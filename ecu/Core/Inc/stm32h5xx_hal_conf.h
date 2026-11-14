@@ -1,9 +1,10 @@
 /**
   **********************************************************************************************************************
-  * @file    stm32h5xx_hal_conf.h
+  * @file    stm32h5xx_hal_conf_template.h
   * @author  MCD Application Team
-  * @brief   HAL configuration file (trimmed from stm32h5xx_hal_conf_template.h).
-  *          Enable additional HAL modules below as the project needs them.
+  * @brief   HAL configuration template file.
+  *          This file should be copied to the application folder and renamed
+  *          to stm32h5xx_hal_conf.h.
   **********************************************************************************************************************
   * @attention
   *
@@ -48,7 +49,7 @@ extern "C" {
 /* #define HAL_DMA2D_MODULE_ENABLED */
 /* #define HAL_DTS_MODULE_ENABLED */
 #define HAL_EXTI_MODULE_ENABLED
-/* #define HAL_ETH_MODULE_ENABLED */
+#define HAL_ETH_MODULE_ENABLED
 /* #define HAL_FDCAN_MODULE_ENABLED */
 #define HAL_FLASH_MODULE_ENABLED
 /* #define HAL_FMAC_MODULE_ENABLED */
@@ -83,14 +84,14 @@ extern "C" {
 /* #define HAL_RTC_MODULE_ENABLED */
 /* #define HAL_SAI_MODULE_ENABLED */
 /* #define HAL_SD_MODULE_ENABLED */
-/* #define HAL_SDIO_MODULE_ENABLED */
+#define HAL_SDIO_MODULE_ENABLED
 /* #define HAL_SDRAM_MODULE_ENABLED */
 /* #define HAL_SMARTCARD_MODULE_ENABLED */
 /* #define HAL_SMBUS_MODULE_ENABLED */
-/* #define HAL_SPI_MODULE_ENABLED */
+#define HAL_SPI_MODULE_ENABLED
 /* #define HAL_SRAM_MODULE_ENABLED */
-#define HAL_TIM_MODULE_ENABLED
-#define HAL_UART_MODULE_ENABLED
+/* #define HAL_TIM_MODULE_ENABLED */
+/* #define HAL_UART_MODULE_ENABLED */
 /* #define HAL_USART_MODULE_ENABLED */
 /* #define HAL_WWDG_MODULE_ENABLED */
 /* #define HAL_XSPI_MODULE_ENABLED */
@@ -102,7 +103,7 @@ extern "C" {
   *        (when HSE is used as system clock source, directly or through the PLL).
   */
 #if !defined  (HSE_VALUE)
-#define HSE_VALUE              8000000UL  /*!< Value of the External oscillator in Hz */
+#define HSE_VALUE              25000000UL /*!< Value of the External oscillator in Hz */
 #endif /* HSE_VALUE */
 
 #if !defined  (HSE_STARTUP_TIMEOUT)
@@ -182,7 +183,7 @@ in voltage and temperature.*/
   * @brief This is the HAL system configuration section
   */
 #define  VDD_VALUE                  3300UL /*!< Value of VDD in mv */
-#define  TICK_INT_PRIORITY          ((1UL<<__NVIC_PRIO_BITS) - 1UL)  /*!< tick interrupt priority (lowest by default) */
+#define  TICK_INT_PRIORITY          4UL  /*!< SysTick priority; matches the 0x40 ThreadX writes in tx_initialize_low_level.S */
 #define  USE_RTOS                   0U
 #define  PREFETCH_ENABLE            0U               /*!< Enable prefetch */
 
@@ -270,6 +271,11 @@ in voltage and temperature.*/
  * Deactivated (0): DMA2D Direct Mode code is present inside driver
   */
 #define USE_DMA2D_COMMAND_LIST_MODE   0U
+
+/* ############################################ Ethernet configuration ############################################## */
+/* DMA descriptor ring sizes (also the HAL defaults); eth_if.c sizes its descriptor arrays and RX buffer pool from them. */
+#define ETH_TX_DESC_CNT               4U
+#define ETH_RX_DESC_CNT               4U
 
 /* Includes ----------------------------------------------------------------------------------------------------------*/
 /**

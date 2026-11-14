@@ -1,2 +1,4 @@
 build/
 .cache/
+third_party/morse-firmware/
+__pycache__/

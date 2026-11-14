@@ -10,3 +10,6 @@
 [submodule "third_party/cmsis_core"]
 	path = third_party/cmsis_core
 	url = https://github.com/STMicroelectronics/cmsis_core.git
+[submodule "third_party/filex"]
+	path = third_party/filex
+	url = https://github.com/eclipse-threadx/filex.git

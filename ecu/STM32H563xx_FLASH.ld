@@ -40,7 +40,7 @@ _estack = ORIGIN(RAM) + LENGTH(RAM); /* end of "RAM" Ram type memory */
 _sstack = _estack - _Min_Stack_Size;
 
 _Min_Heap_Size = 0x200; /* required amount of heap */
-_Min_Stack_Size = 0x800; /* main stack: startup, main() and all ISRs under ThreadX */
+_Min_Stack_Size = 0x400; /* required amount of stack */
 
 /* Memories definition */
 MEMORY
@@ -175,10 +175,6 @@ SECTIONS
     . = . + _Min_Stack_Size;
     . = ALIGN(8);
   } >RAM
-
-  /* First RAM address not used by data/bss/heap, passed to tx_application_define().
-     Usable up to _sstack (the main stack lives at the top of RAM). */
-  __tx_free_memory_start = ADDR(._user_heap_stack) + SIZEOF(._user_heap_stack);
 
   /* Remove information from the compiler libraries */
   /DISCARD/ :
