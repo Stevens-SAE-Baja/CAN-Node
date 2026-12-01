@@ -1,0 +1,1006 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vehicle telemetry</title>
+<style>
+:root {
+  --surface: #fcfcfb; --page: #f4f3f0; --ink: #0b0b0b; --ink2: #52514e;
+  --grid: #e4e2dc; --s1: #2a78d6; --s2: #eb6834;
+  --good: #008300; --warn: #c98500; --crit: #e34948;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --surface: #1a1a19; --page: #111110; --ink: #f0efec; --ink2: #c3c2b7;
+    --grid: #2e2d2a; --s1: #3987e5; --s2: #d95926;
+    --good: #0ca30c; --warn: #eda100; --crit: #e66767;
+  }
+}
+:root[data-theme="dark"] {
+  --surface: #1a1a19; --page: #111110; --ink: #f0efec; --ink2: #c3c2b7;
+  --grid: #2e2d2a; --s1: #3987e5; --s2: #d95926;
+  --good: #0ca30c; --warn: #eda100; --crit: #e66767;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--page); color: var(--ink);
+  font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+.num, td, th { font-variant-numeric: tabular-nums; }
+main { max-width: 1100px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
+.card { background: var(--surface); border: 1px solid var(--grid); border-radius: 10px; padding: 16px; min-width: 0; }
+h1 { font-size: 1.25rem; margin: 0; }
+h2 { font-size: 1rem; margin: 0 0 8px; }
+.sec { color: var(--ink2); }
+.top { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 12px; }
+.top .spacer { flex: 1; }
+.pill { display: inline-flex; gap: 6px; align-items: center; border: 2px solid currentColor; border-radius: 999px; padding: 2px 12px; font-weight: 600; }
+.pill.ok { color: var(--good); } .pill.mid { color: var(--warn); } .pill.bad { color: var(--crit); }
+.pill .lab { color: var(--ink); }
+.logname { color: var(--ink2); font-size: .85rem; overflow-wrap: anywhere; }
+#banner { display: none; border: 2px solid var(--crit); border-radius: 8px; padding: 8px 12px; background: var(--surface); }
+.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px 16px; margin: 0; }
+.metrics div { min-width: 0; }
+.metrics dt { color: var(--ink2); font-size: .8rem; }
+.metrics dd { margin: 0; font-size: 1.15rem; font-weight: 600; }
+button, select, input { font: inherit; color: var(--ink); }
+button { background: var(--surface); border: 1.5px solid var(--ink2); border-radius: 8px; padding: 8px 14px; min-height: 44px; cursor: pointer; }
+button:hover { border-color: var(--ink); }
+button[aria-pressed="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px solid var(--s1); outline-offset: 2px; }
+select, input[type=text] { background: var(--surface); border: 1.5px solid var(--ink2); border-radius: 8px; padding: 8px; min-height: 44px; max-width: 100%; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+label { display: grid; gap: 2px; font-size: .85rem; color: var(--ink2); }
+label input { color: var(--ink); font-size: 1rem; }
+
+.mapbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+.mapbar .sp { flex: 1; }
+#mapbox { position: relative; height: 380px; border: 1px solid var(--grid); border-radius: 8px; overflow: hidden; background: var(--page); }
+#map, #plot { position: absolute; inset: 0; width: 100%; height: 100%; }
+#plot { display: none; }
+.leaflet-container { background: var(--page); font: inherit; }
+#plot .bg { fill: var(--page); }
+#plot .gl { stroke: var(--grid); stroke-width: 1; }
+#plot .trail { fill: none; stroke: var(--s1); stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; }
+#plot .veh { fill: var(--s2); stroke: var(--surface); stroke-width: 2; }
+#plot .hdg { stroke: var(--s2); stroke-width: 2.5; stroke-linecap: round; }
+#plot .st { fill: var(--good); stroke: var(--surface); stroke-width: 1.5; }
+#plot text { fill: var(--ink2); font: 12px system-ui, sans-serif; }
+#plot .sb { stroke: var(--ink); stroke-width: 2; fill: none; }
+#plot .sbt { fill: var(--ink); }
+.vmark { width: 18px; height: 18px; border-radius: 50%; background: #eb6834; border: 3px solid #fff; box-shadow: 0 0 0 1.5px #0b0b0b; }
+.legend { color: var(--ink2); font-size: .85rem; margin-top: 4px; }
+
+.cols { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; }
+.kv dt { color: var(--ink2); } .kv dd { margin: 0; overflow-wrap: anywhere; }
+.tblwrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+th, td { text-align: right; padding: 3px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--ink2); font-weight: 600; }
+
+.charts { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+.chartwrap { position: relative; width: 100%; }
+.chartwrap svg { display: block; width: 100%; height: 170px; touch-action: pan-y; }
+.chartwrap .gl { stroke: var(--grid); stroke-width: 1; }
+.chartwrap .ax { stroke: var(--ink2); stroke-width: 1; }
+.chartwrap text { fill: var(--ink2); font: 12px system-ui, sans-serif; }
+.chartwrap .ln { fill: none; stroke-width: 2; stroke-linejoin: round; }
+.chartwrap .lost { stroke: var(--crit); stroke-width: 2; }
+.chartwrap .mk { stroke: var(--ink2); stroke-dasharray: 4 3; }
+.chartwrap .ch { stroke: var(--ink); stroke-width: 1; }
+.tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--ink2); border-radius: 6px; padding: 4px 8px; font-size: .85rem; white-space: nowrap; display: none; z-index: 2; }
+#fb { min-height: 1.5em; margin-top: 8px; font-weight: 600; }
+#fb.err::before { content: "\2716  "; color: var(--crit); }
+#fb.good::before { content: "\2714  "; color: var(--good); }
+.mbar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 8px; }
+.mbar h2 { margin: 0; }
+.mbar .sp { flex: 1; }
+#motionBody.dim .figs, #motionBody.dim .mdata { opacity: .4; }
+.figs { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.fig { min-width: 0; text-align: center; }
+.fig svg { display: block; width: 100%; max-width: 300px; aspect-ratio: 1; margin: 0 auto; }
+.fig .cap { font-weight: 600; margin-top: 2px; }
+.fig .sub { color: var(--ink2); font-size: .85rem; }
+.fig text { fill: var(--ink2); font: 11px system-ui, sans-serif; }
+.fig .ring { fill: none; stroke: var(--grid); stroke-width: 1; }
+.fig .axl { stroke: var(--ink2); stroke-width: 1; }
+.fig .rim { fill: none; stroke: var(--ink2); stroke-width: 2; }
+.fig .sky { fill: var(--s1); fill-opacity: .4; }
+.fig .gnd { fill: var(--s2); fill-opacity: .5; }
+.fig .hz { stroke: var(--ink); stroke-width: 2; }
+.fig .lad { stroke: var(--ink); stroke-width: 1.2; }
+.fig .ac { fill: none; stroke: var(--ink); stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+.fig .dial text { fill: var(--ink); font: 600 13px system-ui, sans-serif; }
+.fig .dial .tk { stroke: var(--ink2); stroke-width: 1.5; }
+.fig .lug { fill: var(--s2); stroke: var(--surface); stroke-width: 1; }
+.fig .tr { stroke: var(--s1); stroke-width: 2.5; stroke-linecap: round; }
+.fig .dot { fill: var(--s2); stroke: var(--surface); stroke-width: 2; }
+.fig .bg { fill: var(--surface); }
+.badges { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 4px; }
+.badge { border: 1.5px solid currentColor; border-radius: 999px; padding: 0 8px; font-size: .8rem; font-weight: 600; }
+.badge.ok { color: var(--good); } .badge.mid { color: var(--warn); } .badge.bad { color: var(--crit); }
+.mdata { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); margin-top: 16px; }
+.note { color: var(--ink2); font-size: .8rem; margin-top: 8px; }
+.accbox { margin-bottom: 12px; }
+.accbig { font-size: 1.6rem; font-weight: 700; line-height: 1.2; }
+.accsub { color: var(--ink2); font-size: .85rem; }
+.accbox .pill { margin-top: 6px; }
+.accbox.stale .accbig, .accbox.none .accbig { color: var(--ink2); }
+.kv dd.lk { color: var(--ink2); opacity: .6; }
+#plot .acc95 { fill-opacity: .15; stroke-width: 1.5; }
+#plot .acc1 { fill: none; stroke-width: 1; }
+@media (max-width: 520px) {
+  #mapbox { height: 300px; }
+  .charts { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<main>
+  <div id="banner" role="alert"><b>&#x2716; Dashboard server not responding.</b> Retrying...</div>
+
+  <header class="card">
+    <div class="top">
+      <h1>Vehicle telemetry</h1>
+      <span id="pLink" class="pill mid"><span class="ic">&#x25CB;</span><span class="lab">waiting</span></span>
+      <span class="spacer"></span>
+      <span class="logname" id="logname">Log: ...</span>
+    </div>
+    <dl class="metrics">
+      <div><dt>Base&#x2192;vehicle RTT</dt><dd id="mRtt">--</dd></div>
+      <div><dt>Data age</dt><dd id="mAge">--</dd></div>
+      <div><dt>Update rate</dt><dd id="mRate">--</dd></div>
+      <div><dt>Loss</dt><dd id="mLoss">--</dd></div>
+      <div><dt>Vehicle RSSI</dt><dd id="mRssi">--</dd></div>
+      <div><dt>Vehicle uptime</dt><dd id="mUp">--</dd></div>
+    </dl>
+  </header>
+
+  <section class="card" aria-label="Map">
+    <div class="mapbar">
+      <h2 style="margin:0">Position</h2>
+      <label style="display:none" id="selWrap">GPS node<select id="nodeSel"></select></label>
+      <span class="sp"></span>
+      <span class="sec" id="mapMode">Map: loading...</span>
+      <button id="followBtn" aria-pressed="true">Follow</button>
+      <button id="fitBtn">Fit trail</button>
+    </div>
+    <div id="mapbox">
+      <div id="map" role="img" aria-label="Vehicle position map"></div>
+      <svg id="plot" role="img" aria-label="Offline track plot of the vehicle trail"></svg>
+    </div>
+    <div class="legend" id="mapLegend">Trail: distinct GPS fixes only.</div>
+  </section>
+
+  <div class="cols">
+    <section class="card" aria-label="GPS">
+      <h2>GPS <span class="sec" id="gpsNode"></span></h2>
+      <div class="accbox" id="gpsAcc"></div>
+      <dl class="kv" id="gpsKv"></dl>
+      <div class="note" id="gpsAccNote" title="estimated from HDOP &times; UERE (--uere)">Accuracy is estimated from HDOP &times; UERE (<code>--uere</code>, <span id="uereVal">2.5</span> m); the GPS gives no error ellipse. 95% &asymp; 2&sigma;; vertical &asymp; 1.5&times; horizontal (rough).</div>
+    </section>
+    <section class="card" aria-label="Nodes">
+      <h2>CAN nodes</h2>
+      <div class="tblwrap" id="nodesBox"><p class="sec">No data yet.</p></div>
+      <dl class="kv" id="canKv" style="margin-top:12px"></dl>
+    </section>
+  </div>
+
+  <section class="card" aria-label="Motion">
+    <div class="mbar">
+      <h2>Motion <span class="sec" id="imuNode"></span></h2>
+      <label style="display:none" id="imuSelWrap">IMU node<select id="imuSel"></select></label>
+      <span class="sp"></span>
+      <span class="sec" id="imuState">No IMU data yet.</span>
+    </div>
+    <div id="motionBody" class="dim">
+      <div class="figs">
+        <div class="fig"><svg id="att" viewBox="0 0 200 200" role="img" aria-label="Attitude indicator"></svg>
+          <div class="cap" id="attTxt">--</div><div class="badges" id="attBadges"></div></div>
+        <div class="fig"><svg id="cmp" viewBox="0 0 200 200" role="img" aria-label="Heading compass"></svg>
+          <div class="cap" id="cmpTxt">--</div><div class="badges" id="cmpBadges"></div></div>
+        <div class="fig"><svg id="gg" viewBox="0 0 260 260" role="img" aria-label="g-g diagram, last 60 seconds"></svg>
+          <div class="cap" id="ggTxt">--</div><div class="sub" id="ggSub"></div></div>
+      </div>
+      <div class="mdata">
+        <div class="tblwrap" id="imuTbl"></div>
+        <dl class="kv" id="imuKv"></dl>
+      </div>
+    </div>
+    <div class="note">g-g axes are the sensor X (up, longitudinal) and sensor Y (right, lateral); the mounting direction in the vehicle is not known yet. Linear acceleration has gravity removed. Roll is positive right side down, pitch positive nose up (sensor frame assumed).</div>
+  </section>
+
+  <section class="card" aria-label="Motion charts">
+    <h2>Motion, last 60 seconds <span class="sec" id="imuNode2"></span></h2>
+    <div class="charts">
+      <div><b>|Linear accel| and 1 s peak (m/s&sup2;)</b><div class="chartwrap"><svg id="c5" role="img" aria-label="Linear acceleration magnitude and one second peak over time"></svg><div class="tip"></div></div></div>
+      <div><b>Yaw rate (deg/s)</b><div class="chartwrap"><svg id="c6" role="img" aria-label="Yaw rate in degrees per second over time"></svg><div class="tip"></div></div></div>
+      <div><b>Roll and pitch (deg)</b><div class="chartwrap"><svg id="c7" role="img" aria-label="Roll and pitch in degrees over time"></svg><div class="tip"></div></div></div>
+    </div>
+    <div class="legend">Live from the stream at the base ECU poll rate. Blue: |linear accel| / yaw rate / roll. Orange: 1 s peak / (none) / pitch.</div>
+  </section>
+
+  <section class="card" aria-label="Charts">
+    <h2>Last 10 minutes</h2>
+    <div class="charts">
+      <div><b>Speed (m/s)</b><div class="chartwrap"><svg id="c1" role="img" aria-label="Speed in metres per second over time"></svg><div class="tip"></div></div></div>
+      <div><b>Altitude (m)</b><div class="chartwrap"><svg id="c2" role="img" aria-label="Altitude in metres over time"></svg><div class="tip"></div></div></div>
+      <div><b>Vehicle RSSI (dBm)</b><div class="chartwrap"><svg id="c3" role="img" aria-label="Vehicle RSSI in dBm over time"></svg><div class="tip"></div></div></div>
+      <div><b>GPS est. accuracy (m, left) and satellites (right)</b><div class="chartwrap"><svg id="c8" role="img" aria-label="Estimated GPS horizontal accuracy in metres (left axis) and satellite count (right axis) over time"></svg><div class="tip"></div></div></div>
+      <div><b>Base&#x2192;vehicle RTT (ms)</b><div class="chartwrap"><svg id="c4" role="img" aria-label="Base to vehicle round trip time in milliseconds over time"></svg><div class="tip"></div></div></div>
+      <div><b>Radio throughput (packets/s)</b><div class="legend" style="margin:0"><span style="color:var(--s1)">&#9632;</span> rx &middot; <span style="color:var(--s2)">&#9632;</span> tx &middot; <span style="color:var(--crit)">&#9632;</span> fail</div><div class="chartwrap"><svg id="c9" role="img" aria-label="Base ECU HaLow radio packets per second received, sent and failed over time"></svg><div class="tip"></div></div></div>
+      <div><b>Radio throughput (bytes/s)</b><div class="legend" style="margin:0"><span style="color:var(--s1)">&#9632;</span> rx &middot; <span style="color:var(--s2)">&#9632;</span> tx</div><div class="chartwrap"><svg id="c10" role="img" aria-label="Base ECU HaLow radio bytes per second received and sent over time"></svg><div class="tip"></div></div></div>
+    </div>
+    <div class="legend">Blue: est. accuracy (1&sigma;, left axis). Orange: satellites (right axis). Red ticks: no reply from base ECU. Dashed lines: marks. Gaps: no fix or no data.</div>
+  </section>
+
+  <section class="card" aria-label="Mark">
+    <h2>Mark</h2>
+    <form class="row" id="markForm">
+      <label>Note (press M to focus)<input type="text" id="markNote" maxlength="120" placeholder="corner 3, lost fix" autocomplete="off"></label>
+      <button type="submit">Write CSV marker</button>
+    </form>
+    <div id="fb" role="status" aria-live="polite"></div>
+  </section>
+
+  <section class="card" aria-label="Base ECU">
+    <h2>Base ECU</h2>
+    <dl class="kv" id="baseKv"></dl>
+  </section>
+</main>
+
+<script>
+"use strict";
+(function () {
+const $ = (id) => document.getElementById(id);
+const isNum = (v) => typeof v === "number" && isFinite(v);
+const fmt = (v, d) => isNum(v) ? v.toFixed(d || 0) : "--";
+const NEVER = 4294967295, MAXKEEP = 20000, WIN = 10 * 60000;
+const SVGNS = "http://www.w3.org/2000/svg";
+
+let samples = [], marks = [], lastT = 0, state = null, serverOk = true;
+let sel = null;                // selected GPS node id
+let isel = null;               // selected IMU node id
+const G = 9.80665;
+let follow = true;
+const trails = {};             // node -> {pts:[[lat,lon]], next:abs index}
+
+// ------------------------------------------------------------ helpers
+function el(tag, attrs, kids) {
+  const e = document.createElement(tag);
+  if (attrs) for (const k in attrs) { if (k === "text") e.textContent = attrs[k]; else e.setAttribute(k, attrs[k]); }
+  (kids || []).forEach((c) => e.appendChild(typeof c === "string" ? document.createTextNode(c) : c));
+  return e;
+}
+function sv(tag, attrs, txt) {
+  const e = document.createElementNS(SVGNS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (txt !== undefined) e.textContent = txt;
+  return e;
+}
+function clock(ms, sec) {
+  const d = new Date(ms), p = (n) => String(n).padStart(2, "0");
+  return p(d.getHours()) + ":" + p(d.getMinutes()) + (sec === false ? "" : ":" + p(d.getSeconds()));
+}
+function dur(ms) {
+  if (!isNum(ms)) return "--";
+  const s = Math.floor(ms / 1000);
+  return (s >= 3600 ? Math.floor(s / 3600) + " h " : "") + (s >= 60 ? Math.floor(s / 60) % 60 + " min " : "") + s % 60 + " s";
+}
+function ageText(ms) { return !isNum(ms) ? "--" : ms < 10000 ? Math.round(ms) + " ms" : (ms / 1000).toFixed(1) + " s"; }
+function kvFill(dl, pairs) {
+  dl.replaceChildren();
+  pairs.forEach((p) => { dl.appendChild(el("dt", { text: p[0] })); dl.appendChild(el("dd", { text: p[1] })); });
+}
+function compass(d) { return ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(d / 45) % 8]; }
+const QNAME = { 0: "none", 1: "GPS", 2: "DGPS", 4: "RTK fixed", 5: "RTK float", 6: "estimated" };
+
+// current GPS node data from the latest vehicle object
+function curNode() {
+  const v = state && state.vehicle;
+  if (!v || !Array.isArray(v.nodes)) return null;
+  return v.nodes.find((n) => n && n.id === sel) || null;
+}
+function gpsNodeIds() {
+  const v = state && state.vehicle;
+  const ids = (v && Array.isArray(v.nodes)) ? v.nodes.filter((n) => n && n.gps && typeof n.gps === "object").map((n) => n.id) : [];
+  for (const k in trails) if (ids.indexOf(+k) < 0 && trails[k].pts.length) ids.push(+k);
+  return ids.sort((a, b) => a - b);
+}
+
+// ------------------------------------------------------------ header
+function renderHeader() {
+  const s = state, p = $("pLink");
+  const l = s.link, br = s.bridge || {}, v = s.vehicle || {};
+  const m = { ok: ["ok", "✔", "Link OK"], stale: ["mid", "▲", "Stale"], down: ["bad", "✖", "Down"] }[l] || ["mid", "○", "?"];
+  p.className = "pill " + m[0]; p.children[0].textContent = m[1]; p.children[1].textContent = m[2];
+  p.title = l === "down" ? "No reply from the base ECU" : l === "stale" ? "Base ECU reachable, vehicle data missing or older than 3 s" : "";
+  $("mRtt").textContent = isNum(br.rtt_ms) && br.have ? br.rtt_ms + " ms" : "--";
+  renderAgeRate();
+  const lp = isNum(br.loss_pct_60s) ? br.loss_pct_60s : br.loss_pct;
+  $("mLoss").textContent = isNum(lp) ? lp.toFixed(1) + " %" : "--";
+  $("mLoss").title = isNum(br.loss_pct) ? "Since boot: " + br.loss_pct.toFixed(1) + " % (" + br.lost + " of " + br.polls + " polls)" : "";
+  $("mRssi").textContent = isNum(v.rssi) ? v.rssi + " dBm" : "--";
+  $("mUp").textContent = dur(v.uptime_ms);
+  $("logname").textContent = "Log: " + ((s.stats && s.stats.log) || "disabled") + (s.stats && s.stats.sim ? "  (SIMULATED)" : "");
+}
+
+// data age = base cache age at the event + time since the event; rate = events/s over the last 2 s
+function renderAgeRate() {
+  const br = (state && state.bridge) || {}, live = streamLive();
+  $("mAge").textContent = ageText(br.have ? br.age_ms + (live ? performance.now() - evPerf : 0) : null);
+  const now = performance.now();
+  while (evTimes.length && evTimes[0] < now - 2000) evTimes.shift();
+  $("mRate").textContent = live ? (evTimes.length / 2).toFixed(1) + " /s" : "polling";
+  $("mRate").title = live ? "Server-sent events per second (new base ECU data)" : "Event stream not connected: polling /api/state every 500 ms";
+}
+
+// ------------------------------------------------------------ GPS + nodes
+function renderGps() {
+  const n = curNode(), g = n && n.gps;
+  const gk = sel + "|" + (state && state.vehicle ? 1 : 0) + "|" + JSON.stringify(g || null, (k, v) => k === "fix_age_now_ms" ? undefined : v);
+  if (gk === keys.gps) return;
+  keys.gps = gk;
+  $("gpsNode").textContent = sel === null ? "" : "(node " + sel + ")";
+  if (!g) { $("gpsAcc").replaceChildren(); kvFill($("gpsKv"), [["Status", state && state.vehicle ? "No GPS data" : "No vehicle data yet"]]); return; }
+  const health = g.fix_health || (g.fix === 1 ? "good" : "none");
+  const stale = health === "stale";
+  if (isNum(state.uere)) $("uereVal").textContent = String(+state.uere.toFixed(2));
+  const fa = isNum(g.fix_age_now_ms) ? g.fix_age_now_ms : g.fix_age_ms;
+  const box = $("gpsAcc"); box.className = "accbox " + health;
+  const lk = stale ? " (last known)" : "";
+  const accTxt = health === "none" || !isNum(g.h_acc95_m) ? "Accuracy --" : "Accuracy \u00b1" + fmtM(g.h_acc95_m) + " m (95%)" + lk;
+  const subTxt = health === "none" || !isNum(g.h_acc_m) ? "" : "1\u03c3 \u00b1" + fmtM(g.h_acc_m) + " m \u00b7 vertical \u2248 \u00b1" + fmtM(g.v_acc_m) + " m (rough)";
+  const pl = health === "good" ? ["ok", "\u2714", "Good"] : stale ? ["mid", "\u25b2", "Stale \u2014 no fix for " + (isNum(fa) ? Math.round(fa / 1000) : "?") + " s"] : ["bad", "\u2716", "No fix"];
+  box.replaceChildren(el("div", { class: "accbig num", text: accTxt, title: "estimated from HDOP \u00d7 UERE (--uere)" }),
+    el("div", { class: "accsub num", text: subTxt }),
+    el("span", { class: "pill " + pl[0] }, [el("span", { text: pl[1] }), el("span", { class: "lab", text: pl[2] })]));
+  const fixOk = g.fix === 1;
+  const spd = isNum(g.spd_cmps) ? g.spd_cmps / 100 : null;
+  const crs = isNum(g.crs) ? g.crs / 100 : null;
+  let utc = "--", date = "--";
+  if (isNum(g.utc_ms) && g.utc_ms >= 0 && g.utc_ms < 86400000) {
+    const p2 = (x) => String(x).padStart(2, "0");
+    utc = p2(Math.floor(g.utc_ms / 3600000)) + ":" + p2(Math.floor(g.utc_ms / 60000) % 60) + ":" + p2(Math.floor(g.utc_ms / 1000) % 60) + " UTC";
+  }
+  if (isNum(g.date) && g.date > 19000101) { const d = String(g.date); date = d.slice(0, 4) + "-" + d.slice(4, 6) + "-" + d.slice(6, 8); }
+  kvFill($("gpsKv"), [
+    ["Fix", fixOk ? "✔ Fix" : "✖ No fix"],
+    ["Quality", isNum(g.q) ? g.q + " (" + (QNAME[g.q] || "?") + ")" : "--"],
+    ["Satellites", fmt(g.sats)],
+    ["HDOP", isNum(g.hdop) ? (g.hdop / 100).toFixed(2) : "--"],
+    ["Latitude", isNum(g.lat) ? (g.lat / 1e7).toFixed(6) + "°" : "--"],
+    ["Longitude", isNum(g.lon) ? (g.lon / 1e7).toFixed(6) + "°" : "--"],
+    ["Altitude", isNum(g.alt_cm) ? (g.alt_cm / 100).toFixed(1) + " m" : "--"],
+    ["Speed", spd === null ? "--" : spd.toFixed(2) + " m/s  (" + (spd * 3.6).toFixed(1) + " km/h)"],
+    ["Course", crs === null ? "--" : crs.toFixed(1) + "° " + compass(crs)],
+    ["UTC time", utc], ["UTC date", date],
+    ["Fix age", g.fix_age_ms === NEVER ? "never had a fix" : ageText(fa)],
+    ["Frame age", ageText(g.age_ms)],
+  ]);
+  if (stale) {
+    const dl = $("gpsKv");
+    for (let i = 0; i < dl.children.length; i += 2) {
+      if (["Latitude", "Longitude", "Altitude", "Speed", "Course"].indexOf(dl.children[i].textContent) >= 0) {
+        dl.children[i + 1].classList.add("lk"); dl.children[i + 1].textContent += " (last known)";
+      }
+    }
+  }
+}
+function fmtM(v) { return v < 10 ? v.toFixed(1) : v.toFixed(0); }
+function renderNodes() {
+  const v = state && state.vehicle;
+  if (!v) { $("nodesBox").replaceChildren(el("p", { class: "sec", text: "No vehicle data yet." })); kvFill($("canKv"), []); return; }
+  const t0 = state.vehicle_t_ms;
+  const rows = (Array.isArray(v.nodes) ? v.nodes : []).map((n) => {
+    const seen = isNum(t0) && isNum(n.age_ms) ? clock(t0 - n.age_ms) : "--";
+    const caps = isNum(n.caps) ? ((n.caps & 1 ? ["GPS"] : []).concat(n.caps & 2 ? ["IMU"] : []).join(" / ") || "none") + (n.caps & ~3 ? " (0x" + n.caps.toString(16) + ")" : "") : "--";
+    return [n.id, n.online ? "✔ online" : "✖ offline", ageText(n.age_ms), dur(n.uptime_ms), caps, seen];
+  });
+  const t = el("table");
+  const hr = el("tr"); ["ID", "Online", "Age", "Uptime", "Caps", "Last seen"].forEach((h) => hr.appendChild(el("th", { scope: "col", text: h })));
+  t.appendChild(el("thead", null, [hr]));
+  const tb = el("tbody");
+  rows.forEach((r) => { const tr = el("tr"); r.forEach((c) => tr.appendChild(el("td", { text: String(c) }))); tb.appendChild(tr); });
+  if (!rows.length) tb.appendChild(el("tr", null, [el("td", { text: "no nodes seen yet", colspan: "6" })]));
+  t.appendChild(tb);
+  $("nodesBox").replaceChildren(t);
+  const c = v.can || {};
+  kvFill($("canKv"), [["CAN", c.init === 0 ? "✔ init ok" : "✖ init " + c.init], ["Bus-off", c.bus_off ? "✖ yes" : "no"],
+    ["TEC / REC", fmt(c.tec) + " / " + fmt(c.rec)], ["Frames rx", fmt(c.rx)], ["Vehicle link", v.link_up ? "✔ up" : "✖ down"], ["Role", String(v.role || "--")]]);
+}
+function renderBase() {
+  const b = state && state.base_status;
+  if (!b) { kvFill($("baseKv"), [["Status", "No reply yet"]]); return; }
+  const br = state.bridge || {};
+  kvFill($("baseKv"), [
+    ["Role / IP", String(b.role || "--") + " / " + String(b.ip || "--")],
+    ["Link", b.link_up === 1 ? "✔ up" : "✖ down"], ["Associated STAs", fmt(b.ap_stas)],
+    ["Uptime", dur(b.uptime_ms)], ["Status age", ageText(b.age_ms)],
+    ["Vehicle polls", br.polls === undefined ? "--" : br.polls + " (" + br.replies + " replies, " + br.lost + " lost, " + br.consec_lost + " in a row)"],
+    ["Poller (base status)", b.poll ? fmt(b.poll.polls) + " polls, " + fmt(b.poll.replies) + " replies, " + fmt(b.poll.lost) + " lost, rtt " + fmt(b.poll.rtt_last) + " ms" : "--"],
+    ["Heap free", fmt(b.heap_free)], ["Fatal count", fmt(b.fatal)],
+  ]);
+}
+
+// ------------------------------------------------------------ map
+let L_ok = false, lmap = null, lmark = null, lline = null, lacc95 = null, lacc1 = null, lastAccKey = "", lShown = 0, tileOk = 0, tileErr = 0, useSvg = false;
+function setMode(svg, why) {
+  useSvg = svg;
+  $("map").style.display = svg ? "none" : "block";
+  $("plot").style.display = svg ? "block" : "none";
+  $("mapMode").textContent = svg ? "Offline plot" + (why ? " (" + why + ")" : "") : "Map: OpenStreetMap";
+  $("followBtn").style.display = svg ? "none" : "";
+  if (svg) drawPlot(); else if (lmap) lmap.invalidateSize();
+}
+setMode(true, "loading map");
+function startLeaflet() {
+  try {
+    lmap = L.map("map", { zoomControl: true }).setView([40.7462, -74.0245], 16);
+    const tl = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(lmap);
+    tl.on("tileload", () => { tileOk++; });
+    tl.on("tileerror", () => { tileErr++; if (tileOk === 0 && tileErr >= 4 && !useSvg) setMode(true, "tiles unavailable"); });
+    lline = L.polyline([], { color: "#2a78d6", weight: 4 }).addTo(lmap);
+    lacc95 = L.circle([0, 0], { radius: 1, interactive: false, weight: 1.5, fillOpacity: .15 });
+    lacc1 = L.circle([0, 0], { radius: 1, interactive: false, weight: 1, fill: false });
+    lmark = L.marker([40.7462, -74.0245], { icon: L.divIcon({ className: "", html: '<div class="vmark"></div>', iconSize: [18, 18], iconAnchor: [9, 9] }) });
+    lmap.on("dragstart", () => setFollow(false));
+    L_ok = true;
+    setMode(false);
+    // if no tile arrives at all, drop back to the offline plot
+    setTimeout(() => { if (tileOk === 0 && !useSvg) setMode(true, "no tiles"); }, 8000);
+  } catch (e) { setMode(true, "map error"); }
+}
+(function loadLeaflet() {
+  const css = el("link", { rel: "stylesheet", href: "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css", crossorigin: "" });
+  document.head.appendChild(css);
+  const s = el("script", { src: "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js", crossorigin: "" });
+  s.onload = () => { if (window.L) startLeaflet(); else setMode(true, "no map library"); };
+  s.onerror = () => setMode(true, "offline");
+  document.head.appendChild(s);
+  setTimeout(() => { if (!window.L && !useSvg) setMode(true, "map library timeout"); else if (!window.L) setMode(true, "offline"); }, 10000);
+})();
+function setFollow(f) { follow = f; $("followBtn").setAttribute("aria-pressed", f ? "true" : "false"); if (f) updateMap(); }
+$("followBtn").addEventListener("click", () => setFollow(!follow));
+$("fitBtn").addEventListener("click", () => {
+  const tr = sel !== null && trails[sel];
+  if (!useSvg && lmap && tr && tr.pts.length) { setFollow(false); lmap.fitBounds(L.latLngBounds(tr.pts), { padding: [20, 20], maxZoom: 19 }); }
+  else drawPlot();
+});
+// newest good fix straight from the stream (the trail itself still comes from /api/trail)
+function livePos() {
+  const n = curNode(), g = n && n.gps;
+  if (!g || g.fix_health !== "good" || !isNum(g.lat) || !isNum(g.lon) || (g.lat === 0 && g.lon === 0)) return null;
+  return [g.lat / 1e7, g.lon / 1e7];
+}
+function updateMap() {
+  const tr = sel !== null ? trails[sel] : null;
+  if (useSvg || !lmap || !tr) { if (useSvg) drawPlot(); return; }
+  if (tr.reset) { lline.setLatLngs(tr.pts); lShown = tr.pts.length; tr.reset = false; }
+  else { for (; lShown < tr.pts.length; lShown++) lline.addLatLng(tr.pts[lShown]); }
+  const lp = livePos();
+  if (tr.pts.length || lp) {
+    const p = lp || tr.pts[tr.pts.length - 1];
+    if (!lmark._map) lmark.addTo(lmap);
+    lmark.setLatLng(p);
+    updateAcc(p);
+    if (follow) lmap.setView(p, lmap.getZoom() < 14 ? 17 : lmap.getZoom(), { animate: false });
+  }
+}
+const cssv = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim() || "#2a78d6";
+// accuracy circle (95%) + thin 1-sigma ring around the last trail point; good = accent, stale = warning, none = hidden
+function accInfo() {
+  const n = curNode(), g = n && n.gps;
+  if (!g || g.fix_health === "none" || !isNum(g.h_acc95_m)) return null;
+  return { r95: g.h_acc95_m, r1: g.h_acc_m, health: g.fix_health };
+}
+function updateAcc(p) {
+  if (useSvg || !lmap || !lacc95) return;
+  const a = accInfo();
+  if (!a || !p) { lmap.removeLayer(lacc95); lmap.removeLayer(lacc1); return; }
+  const col = cssv(a.health === "stale" ? "--warn" : "--s1");
+  lacc95.setStyle({ color: col, fillColor: col }); lacc1.setStyle({ color: col });
+  lacc95.setLatLng(p).setRadius(a.r95); lacc1.setLatLng(p).setRadius(a.r1);
+  if (!lmap.hasLayer(lacc95)) { lacc95.addTo(lmap); lacc1.addTo(lmap); if (lmark._map) lmark.addTo(lmap); }
+}
+function refreshAcc() {
+  const a = accInfo(), key = a ? a.health + ":" + a.r95.toFixed(1) : "";
+  if (key === lastAccKey) return;
+  lastAccKey = key;
+  const tr = sel !== null ? trails[sel] : null;
+  if (useSvg) drawPlot(); else updateAcc(tr && tr.pts.length ? tr.pts[tr.pts.length - 1] : null);
+}
+function niceLen(m) { const b = Math.pow(10, Math.floor(Math.log10(m))); for (const k of [1, 2, 5, 10]) if (k * b >= m * 0.6) return k * b; return 10 * b; }
+function drawPlot() {
+  const svg = $("plot"), W = svg.clientWidth || 600, H = svg.clientHeight || 360;
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+  svg.replaceChildren(sv("rect", { class: "bg", x: 0, y: 0, width: W, height: H }));
+  const tr = sel !== null ? trails[sel] : null;
+  if (!tr || !tr.pts.length) { svg.appendChild(sv("text", { x: W / 2, y: H / 2, "text-anchor": "middle" }, "No GPS fix yet")); return; }
+  const pts = tr.pts, lat0 = pts[pts.length - 1][0], lon0 = pts[pts.length - 1][1];
+  const kx = 111320 * Math.cos(lat0 * Math.PI / 180), ky = 111320;
+  let x0 = 1e18, x1 = -1e18, y0 = 1e18, y1 = -1e18;
+  const m = pts.map((p) => { const x = (p[1] - lon0) * kx, y = (p[0] - lat0) * ky; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; return [x, y]; });
+  const pad = 30, spanX = Math.max(x1 - x0, 20), spanY = Math.max(y1 - y0, 20);
+  const sc = Math.min((W - 2 * pad) / spanX, (H - 2 * pad - 14) / spanY);   // px per metre
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  const X = (x) => W / 2 + (x - cx) * sc, Y = (y) => H / 2 - 7 - (y - cy) * sc;
+  // grid every nice step
+  const step = niceLen(60 / sc);
+  for (let gx = Math.ceil((cx - W / 2 / sc) / step) * step; X(gx) < W; gx += step) svg.appendChild(sv("line", { class: "gl", x1: X(gx), x2: X(gx), y1: 0, y2: H }));
+  for (let gy = Math.ceil((cy - H / 2 / sc) / step) * step; Y(gy) > 0; gy += step) svg.appendChild(sv("line", { class: "gl", x1: 0, x2: W, y1: Y(gy), y2: Y(gy) }));
+  const k = Math.max(1, Math.ceil(m.length / 3000));
+  let d = "";
+  for (let i = 0; i < m.length; i += k) d += (d ? "L" : "M") + X(m[i][0]).toFixed(1) + " " + Y(m[i][1]).toFixed(1);
+  const last = m[m.length - 1];
+  if ((m.length - 1) % k) d += "L" + X(last[0]).toFixed(1) + " " + Y(last[1]).toFixed(1);
+  const acc = accInfo();
+  if (acc) {
+    const col = "var(" + (acc.health === "stale" ? "--warn" : "--s1") + ")", cx = X(last[0]), cy = Y(last[1]);
+    svg.appendChild(sv("circle", { class: "acc95", cx: cx, cy: cy, r: acc.r95 * sc, fill: col, stroke: col }));
+    svg.appendChild(sv("circle", { class: "acc1", cx: cx, cy: cy, r: acc.r1 * sc, stroke: col }));
+  }
+  svg.appendChild(sv("path", { class: "trail", d: d }));
+  svg.appendChild(sv("circle", { class: "st", cx: X(m[0][0]), cy: Y(m[0][1]), r: 5 }));
+  const n = curNode(), g = n && n.gps;
+  if (g && isNum(g.crs) && g.fix === 1) {
+    const a = g.crs / 100 * Math.PI / 180;
+    svg.appendChild(sv("line", { class: "hdg", x1: X(last[0]), y1: Y(last[1]), x2: X(last[0]) + Math.sin(a) * 22, y2: Y(last[1]) - Math.cos(a) * 22 }));
+  }
+  svg.appendChild(sv("circle", { class: "veh", cx: X(last[0]), cy: Y(last[1]), r: 7 }));
+  // scale bar
+  const len = niceLen(Math.min(W / 4, 150) / sc), px = len * sc, bx = 12, by = H - 14;
+  svg.appendChild(sv("path", { class: "sb", d: "M" + bx + " " + (by - 5) + "V" + by + "H" + (bx + px) + "V" + (by - 5) }));
+  svg.appendChild(sv("text", { class: "sbt", x: bx + px / 2, y: by - 7, "text-anchor": "middle" }, len >= 1000 ? len / 1000 + " km" : len + " m"));
+  svg.appendChild(sv("text", { x: W - 10, y: 18, "text-anchor": "end" }, "N ↑"));
+  svg.appendChild(sv("text", { x: W - 10, y: H - 6, "text-anchor": "end" }, "start = green"));
+}
+window.addEventListener("resize", () => { if (useSvg) drawPlot(); drawCharts(); });
+
+// ------------------------------------------------------------ charts
+function niceStep(raw) { const b = Math.pow(10, Math.floor(Math.log10(raw))); for (const k of [1, 2, 2.5, 5, 10]) if (k * b >= raw) return k * b; return 10 * b; }
+const gv = (s, key) => { if (sel === null || !s.gps) return null; for (const g of s.gps) if (g.n === sel) return g.fix === 1 ? g[key] : null; return null; };
+const gn = (s) => { if (sel === null || !s.gps) return null; for (const g of s.gps) if (g.n === sel) return g; return null; };
+const gi = (s) => { if (isel === null || !s.imu) return null; for (const m of s.imu) if (m.n === isel && m.st === 2) return m; return null; };
+const ik = (s, key) => { const m = gi(s); return m ? m[key] : null; };
+const hiBuf = [];               // last 60 s of samples at full rate, fed by the stream (seeded from /api/history?hi=1)
+let lastHiT = 0;
+const fmtBps = (v) => v < 1000 ? v.toFixed(0) + " B/s" : (v / 1000).toFixed(1) + " kB/s";
+const CH = [
+  { id: "c1", get: (s) => gv(s, "spd"), unit: "m/s", color: "--s1", min0: true, fmt: (v) => v.toFixed(1) + " m/s" },
+  { id: "c2", get: (s) => gv(s, "alt"), unit: "m", color: "--s1", fmt: (v) => v.toFixed(1) + " m" },
+  { id: "c8", min0: true, series: [{ get: (s) => { const g = gn(s); return g && g.fix_health === "good" ? g.h_acc_m : null; }, color: "--s1", fmt: (v) => "acc \u00b1" + v.toFixed(1) + " m" },
+                       { get: (s) => { const g = gn(s); return g && isNum(g.sats) ? g.sats : null; }, color: "--s2", axis: 2, fmt: (v) => v + " sats" }] },
+  { id: "c3", get: (s) => s.ok ? s.rssi : null, unit: "dBm", color: "--s2", lost: true, fmt: (v) => v + " dBm" },
+  { id: "c4", get: (s) => s.ok && s.have ? s.rtt : null, unit: "ms", color: "--s2", min0: true, lost: true, fmt: (v) => v.toFixed(0) + " ms" },
+  { id: "c9", min0: true, lost: true, series: [
+    { get: (s) => isNum(s.prx) ? s.prx : null, color: "--s1", fmt: (v) => "rx " + v.toFixed(1) + " pkt/s" },
+    { get: (s) => isNum(s.ptx) ? s.ptx : null, color: "--s2", fmt: (v) => "tx " + v.toFixed(1) + " pkt/s" },
+    { get: (s) => isNum(s.pfail) && s.pfail > 0 ? s.pfail : null, color: "--crit", fmt: (v) => "fail " + v.toFixed(1) + " pkt/s" }] },
+  { id: "c10", min0: true, lost: true, tick: (v) => v >= 1000 ? +(v / 1000).toFixed(1) + "k" : String(+v.toFixed(0)), series: [
+    { get: (s) => isNum(s.brx) ? s.brx : null, color: "--s1", fmt: (v) => "rx " + fmtBps(v) },
+    { get: (s) => isNum(s.btx) ? s.btx : null, color: "--s2", fmt: (v) => "tx " + fmtBps(v) }] },
+  { id: "c5", hi: true, win: 60000, series: [{ get: (s) => { const m = gi(s); return m && isNum(m.lx) && isNum(m.ly) ? Math.sqrt(m.lx * m.lx + m.ly * m.ly + (m.lz || 0) * (m.lz || 0)) : null; }, color: "--s1", fmt: (v) => v.toFixed(2) + " m/s\u00b2" },
+                       { get: (s) => ik(s, "lpk"), color: "--s2", fmt: (v) => "pk " + v.toFixed(2) }], min0: true },
+  { id: "c6", hi: true, win: 60000, get: (s) => ik(s, "gz"), unit: "deg/s", color: "--s1", fmt: (v) => v.toFixed(1) + " deg/s" },
+  { id: "c7", hi: true, win: 60000, series: [{ get: (s) => ik(s, "roll"), color: "--s1", fmt: (v) => "roll " + v.toFixed(1) + "\u00b0" },
+                       { get: (s) => ik(s, "pitch"), color: "--s2", fmt: (v) => "pitch " + v.toFixed(1) + "\u00b0" }] },
+];
+function drawChart(o) {
+  const svg = $(o.id), tip = svg.nextElementSibling;
+  const W = svg.clientWidth || 340, H = svg.clientHeight || 170;
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+  svg.replaceChildren();
+  const SR = o.series || [{ get: o.get, color: o.color, fmt: o.fmt }];
+  const two = SR.some((r) => r.axis === 2);
+  const Lm = 42, R = two ? 34 : 8, T = 8, B = 22, pw = W - Lm - R, ph = H - T - B;
+  const win = o.win || WIN;
+  const now = (state && state.now) || Date.now(), x1 = now, x0 = now - win;
+  const vis = (o.hi ? hiBuf : samples).filter((s) => s.t >= x0 - 2000);
+  let lo = Infinity, hi = -Infinity;
+  let hi2 = 0;
+  for (const s of vis) for (const r of SR) { const v = r.get(s); if (r.axis === 2) { if (isNum(v) && v > hi2) hi2 = v; continue; } if (isNum(v)) { if (v < lo) lo = v; if (v > hi) hi = v; } }
+  if (!isFinite(lo)) { lo = 0; hi = 1; }
+  if (o.min0) lo = Math.min(lo, 0);
+  if (hi - lo < 1) { hi = lo + 1; }
+  const stp = niceStep((hi - lo) / 4);
+  lo = Math.floor(lo / stp) * stp; hi = Math.ceil(hi / stp) * stp;
+  // optional right axis (zero-based), same number of divisions so the gridlines line up
+  const nd = Math.max(1, Math.round((hi - lo) / stp)), stp2 = niceStep(Math.max(hi2, 1) / nd), top2 = stp2 * nd;
+  const X = (t) => Lm + (t - x0) / (x1 - x0) * pw, Y1 = (v) => T + (1 - (v - lo) / (hi - lo)) * ph, Y2 = (v) => T + (1 - v / top2) * ph;
+  for (const r of SR) r.Y = r.axis === 2 ? Y2 : Y1;
+  const Y = Y1;
+  if (two) for (let i = 0; i <= nd; i++) svg.appendChild(sv("text", { x: Lm + pw + 5, y: Math.round(Y(lo + i * (hi - lo) / nd)) + 4, "text-anchor": "start", style: "fill:var(" + SR.filter((r) => r.axis === 2)[0].color + ")" }, String(+(i * stp2).toFixed(2))));
+  for (let v = lo; v <= hi + 1e-9; v += stp) {
+    const y = Math.round(Y(v)) + .5;
+    svg.appendChild(sv("line", { class: "gl", x1: Lm, x2: Lm + pw, y1: y, y2: y }));
+    svg.appendChild(sv("text", { x: Lm - 5, y: y + 4, "text-anchor": "end" }, (o.tick || ((x) => String(+x.toFixed(2))))(v)));
+  }
+  const tst = o.win ? 10000 : 120000;
+  for (let t = Math.ceil(x0 / tst) * tst; t <= x1; t += tst) {
+    const x = Math.round(X(t)) + .5;
+    svg.appendChild(sv("line", { class: "gl", x1: x, x2: x, y1: T, y2: T + ph }));
+    svg.appendChild(sv("text", { x: x, y: H - 6, "text-anchor": "middle" }, clock(t, !!o.win)));
+  }
+  for (const m of marks) if (m.t >= x0 && m.t <= x1) { const x = Math.round(X(m.t)) + .5; svg.appendChild(sv("line", { class: "mk", x1: x, x2: x, y1: T, y2: T + ph })); }
+  svg.appendChild(sv("line", { class: "ax", x1: Lm, x2: Lm + pw, y1: T + ph + .5, y2: T + ph + .5 }));
+  for (const r of SR) {
+    const col = "var(" + r.color + ")", get = r.get;
+    let d = "", pen = false, dots = "";
+    for (let i = 0; i < vis.length; i++) {
+      const s = vis[i], v = get(s);
+      if (!isNum(v)) { pen = false; continue; }
+      d += (pen ? "L" : "M") + X(s.t).toFixed(1) + " " + r.Y(v).toFixed(1); pen = true;
+      const a = vis[i - 1], b = vis[i + 1];
+      if (!(a && isNum(get(a))) && !(b && isNum(get(b)))) dots += "M" + (X(s.t) - 1.5).toFixed(1) + " " + r.Y(v).toFixed(1) + "h3";
+    }
+    svg.appendChild(sv("path", { class: "ln", d: d, stroke: col }));
+    if (dots) svg.appendChild(sv("path", { class: "ln", d: dots, stroke: col, "stroke-width": 4, "stroke-linecap": "round" }));
+  }
+  if (o.lost) for (const s of vis) if (!s.ok) { const x = Math.round(X(s.t)) + .5; svg.appendChild(sv("line", { class: "lost", x1: x, x2: x, y1: T + ph - 7, y2: T + ph - 1 })); }
+  const hv = svg._hover;
+  tip.style.display = "none";
+  if (hv && vis.length && hv.x >= Lm && hv.x <= Lm + pw) {
+    const t = x0 + (hv.x - Lm) / pw * (x1 - x0);
+    let best = null, bd = 1e18;
+    for (const s of vis) { const dd = Math.abs(s.t - t); if (dd < bd) { bd = dd; best = s; } }
+    const x = Math.round(X(best.t)) + .5;
+    svg.appendChild(sv("line", { class: "ch", x1: x, x2: x, y1: T, y2: T + ph }));
+    const txt = [];
+    for (const r of SR) {
+      const v = r.get(best);
+      if (isNum(v)) { svg.appendChild(sv("circle", { cx: x, cy: r.Y(v), r: 4, fill: "var(" + r.color + ")", stroke: "var(--surface)", "stroke-width": 2 })); txt.push(r.fmt(v)); }
+    }
+    tip.textContent = clock(best.t) + "  " + (txt.length ? txt.join(" / ") : best.ok ? "no data" : "no reply");
+    tip.style.display = "block";
+    tip.style.left = Math.max(0, Math.min(W - tip.offsetWidth, x + 10)) + "px";
+    tip.style.top = (T + 4) + "px";
+  }
+}
+function drawCharts() { CH.forEach(drawChart); }
+function drawShortCharts() { CH.forEach((o) => { if (o.hi) drawChart(o); }); }
+CH.forEach((o) => {
+  const svg = $(o.id);
+  const f = (e) => { svg._hover = { x: e.clientX - svg.getBoundingClientRect().left }; drawChart(o); };
+  svg.addEventListener("pointermove", f); svg.addEventListener("pointerdown", f);
+  svg.addEventListener("pointerleave", () => { svg._hover = null; drawChart(o); });
+});
+if (window.matchMedia) { const mq = window.matchMedia("(prefers-color-scheme: dark)"); if (mq.addEventListener) mq.addEventListener("change", drawCharts); }
+
+// ------------------------------------------------------------ node selector
+function syncSelector() {
+  const ids = gpsNodeIds();
+  if (sel === null || (ids.length && ids.indexOf(sel) < 0)) { if (ids.length) { sel = ids[0]; } }
+  $("selWrap").style.display = ids.length > 1 ? "" : "none";
+  const s = $("nodeSel");
+  if (s.options.length !== ids.length || Array.prototype.some.call(s.options, (o, i) => +o.value !== ids[i])) {
+    s.replaceChildren(); ids.forEach((i) => s.appendChild(el("option", { value: String(i), text: "Node " + i })));
+  }
+  if (sel !== null) s.value = String(sel);
+}
+$("nodeSel").addEventListener("change", () => { sel = +$("nodeSel").value; trailReset(); pollTrail(); keys = {}; schedule(ALL); drawCharts(); });
+function trailReset() { if (lline) { lline.setLatLngs([]); lShown = 0; } }
+
+// ------------------------------------------------------------ motion
+const IMU_STATE = { 0: "absent", 1: "initialising", 2: "running", 3: "error" };
+function imuNodeIds() {
+  const v = state && state.vehicle;
+  const ids = (v && Array.isArray(v.nodes)) ? v.nodes.filter((n) => n && n.imu && typeof n.imu === "object").map((n) => n.id) : [];
+  return ids.sort((a, b) => a - b);
+}
+function syncImuSelector() {
+  const ids = imuNodeIds();
+  if (isel === null || (ids.length && ids.indexOf(isel) < 0)) { if (ids.length) isel = ids[0]; }
+  $("imuSelWrap").style.display = ids.length > 1 ? "" : "none";
+  const s = $("imuSel");
+  if (s.options.length !== ids.length || Array.prototype.some.call(s.options, (o, i) => +o.value !== ids[i])) {
+    s.replaceChildren(); ids.forEach((i) => s.appendChild(el("option", { value: String(i), text: "Node " + i })));
+  }
+  if (isel !== null) s.value = String(isel);
+}
+$("imuSel").addEventListener("change", () => { isel = +$("imuSel").value; keys = {}; schedule(ALL); drawCharts(); });
+function badge(text, cls) { return el("span", { class: "badge " + cls, text: text }); }
+const qcls = (q) => q >= 3 ? "ok" : q === 2 ? "mid" : "bad";
+function accBadge(label, q) { return badge(label + " " + (isNum(q) ? q + "/3" : "--"), isNum(q) ? qcls(q) : "mid"); }
+// The three figures are built once; each update only changes attributes (transforms, one path per age bucket).
+let attH = null, attLug = null, cmpDial = null, ggRings = null, ggPaths = [], ggDot = null, ggFull = 0;
+function initAtt() {
+  const svg = $("att"), k = 2.2;
+  const defs = sv("defs", {}), cp = sv("clipPath", { id: "attClip" });
+  cp.appendChild(sv("circle", { cx: 100, cy: 100, r: 88 })); defs.appendChild(cp); svg.appendChild(defs);
+  svg.appendChild(sv("rect", { class: "bg", x: 0, y: 0, width: 200, height: 200 }));
+  const clip = sv("g", { "clip-path": "url(#attClip)" });
+  attH = sv("g", { transform: "rotate(0 100 100)" });
+  attH.appendChild(sv("rect", { class: "sky", x: -200, y: -300, width: 600, height: 400 }));
+  attH.appendChild(sv("rect", { class: "gnd", x: -200, y: 100, width: 600, height: 400 }));
+  attH.appendChild(sv("line", { class: "hz", x1: -200, x2: 400, y1: 100, y2: 100 }));
+  for (let a = -30; a <= 30; a += 10) {
+    if (!a) continue;
+    const y = 100 - a * k, w = a % 20 === 0 ? 30 : 16;
+    attH.appendChild(sv("line", { class: "lad", x1: 100 - w, x2: 100 + w, y1: y, y2: y }));
+    if (a % 20 === 0) attH.appendChild(sv("text", { x: 100 + w + 4, y: y + 4 }, String(Math.abs(a))));
+  }
+  clip.appendChild(attH); svg.appendChild(clip);
+  svg.appendChild(sv("circle", { class: "rim", cx: 100, cy: 100, r: 88 }));
+  for (const a of [-60, -30, 0, 30, 60]) {
+    const t = a * Math.PI / 180, l = a % 60 === 0 && a ? 8 : 12;
+    svg.appendChild(sv("line", { class: "axl", x1: 100 + 88 * Math.sin(t), y1: 100 - 88 * Math.cos(t), x2: 100 + (88 - l) * Math.sin(t), y2: 100 - (88 - l) * Math.cos(t) }));
+  }
+  svg.appendChild(sv("path", { class: "ac", d: "M60 100H88M112 100H140M100 100m-3 0a3 3 0 1 0 6 0a3 3 0 1 0-6 0" }));
+  attLug = sv("path", { class: "lug", d: "M100 14l-6-10h12z", transform: "rotate(0 100 100)" });
+  svg.appendChild(attLug);
+}
+function drawAtt(roll, pitch, live) {
+  const r = live ? roll : 0, p = live ? pitch : 0;
+  attH.setAttribute("transform", "rotate(" + (-r).toFixed(2) + " 100 100) translate(0 " + (p * 2.2).toFixed(2) + ")");
+  attLug.setAttribute("transform", "rotate(" + (-r).toFixed(2) + " 100 100)");
+  attLug.style.display = live ? "" : "none";
+}
+function initCmp() {
+  const svg = $("cmp");
+  svg.appendChild(sv("circle", { class: "rim", cx: 100, cy: 100, r: 88 }));
+  cmpDial = sv("g", { class: "dial", transform: "rotate(0 100 100)" });
+  for (let a = 0; a < 360; a += 10) {
+    const t = a * Math.PI / 180, l = a % 30 === 0 ? 10 : 5;
+    cmpDial.appendChild(sv("line", { class: "tk", x1: 100 + 88 * Math.sin(t), y1: 100 - 88 * Math.cos(t), x2: 100 + (88 - l) * Math.sin(t), y2: 100 - (88 - l) * Math.cos(t) }));
+  }
+  [[0, "N"], [90, "E"], [180, "S"], [270, "W"]].forEach((c) => {
+    const t = c[0] * Math.PI / 180, x = 100 + 65 * Math.sin(t), yy = 100 - 65 * Math.cos(t);
+    cmpDial.appendChild(sv("text", { x: x, y: yy + 5, "text-anchor": "middle", transform: "rotate(" + c[0] + " " + x.toFixed(1) + " " + yy.toFixed(1) + ")" }, c[1]));
+  });
+  svg.appendChild(cmpDial);
+  svg.appendChild(sv("path", { class: "lug", d: "M100 8l-8 16h16z" }));
+  svg.appendChild(sv("path", { class: "ac", d: "M100 120V78M88 90l12-14l12 14" }));
+}
+function drawCmp(yaw, live) { cmpDial.setAttribute("transform", "rotate(" + (-(live ? yaw : 0)).toFixed(2) + " 100 100)"); }
+function initGG() {
+  const svg = $("gg"), C = 130;
+  svg.appendChild(sv("rect", { class: "bg", x: 0, y: 0, width: 260, height: 260 }));
+  ggRings = sv("g", {}); svg.appendChild(ggRings);
+  svg.appendChild(sv("line", { class: "axl", x1: C - 118, x2: C + 118, y1: C, y2: C }));
+  svg.appendChild(sv("line", { class: "axl", x1: C, x2: C, y1: C - 118, y2: C + 118 }));
+  svg.appendChild(sv("text", { x: C + 120, y: C - 4, "text-anchor": "end" }, "+Y"));
+  svg.appendChild(sv("text", { x: C + 4, y: 12 }, "+X"));
+  for (let i = 0; i < 3; i++) { const p = sv("path", { class: "tr", fill: "none", "stroke-opacity": [0.25, 0.55, 1][i] }); ggPaths.push(p); svg.appendChild(p); }
+  ggDot = sv("circle", { class: "dot", cx: C, cy: C, r: 6 }); svg.appendChild(ggDot);
+}
+// pts: [lx, ly, t] last 60 s, m = current {lx, ly} or null; trail drawn as 3 age buckets (oldest faintest)
+function drawGG(m, pts) {
+  const C = 130;
+  let pk = 0;
+  for (const p of pts) pk = Math.max(pk, Math.hypot(p[0], p[1]) / G);
+  const full = pk > 0.5 ? 1 : 0.5, sc = 112 / full;    // px per g
+  if (full !== ggFull) {
+    ggFull = full; ggRings.replaceChildren();
+    for (const g of [0.25, 0.5, 1]) {
+      if (g > full + 1e-9) continue;
+      ggRings.appendChild(sv("circle", { class: "ring", cx: C, cy: C, r: g * sc }));
+      ggRings.appendChild(sv("text", { x: C + 3, y: C - g * sc - 2 }, g + " g"));
+    }
+  }
+  const now = (state && state.now) || Date.now();
+  const d = ["", "", ""];
+  let prevB = -1, a = null;
+  for (let i = 0; i < pts.length; i++) {
+    const b = [C + pts[i][1] / G * sc, C - pts[i][0] / G * sc];
+    if (a) {
+      const age = (now - pts[i][2]) / 60000, bk = age > 2 / 3 ? 0 : age > 1 / 3 ? 1 : 2;
+      if (bk !== prevB) { d[bk] += "M" + a[0].toFixed(1) + " " + a[1].toFixed(1); prevB = bk; }
+      d[bk] += "L" + b[0].toFixed(1) + " " + b[1].toFixed(1);
+    }
+    a = b;
+  }
+  for (let i = 0; i < 3; i++) ggPaths[i].setAttribute("d", d[i]);
+  if (m && isNum(m.lx) && isNum(m.ly)) {
+    ggDot.setAttribute("cx", (C + m.ly / G * sc).toFixed(1)); ggDot.setAttribute("cy", (C - m.lx / G * sc).toFixed(1)); ggDot.style.display = "";
+  } else ggDot.style.display = "none";
+  return pk;
+}
+initAtt(); initCmp(); initGG();
+function imuNow() {
+  const v = state && state.vehicle, n = v && Array.isArray(v.nodes) ? v.nodes.find((x) => x && x.id === isel) : null;
+  return n ? n.imu : null;
+}
+// fast part: every event (attitude, compass, g-g, numbers in the captions)
+function renderMotion() {
+  const body = $("motionBody"), im = imuNow();
+  const ok = !!im && im.state === 2;
+  $("imuNode").textContent = isel === null ? "" : "(node " + isel + ")";
+  $("imuNode2").textContent = $("imuNode").textContent;
+  const cls = ok ? "" : "dim";
+  if (body.className !== cls) body.className = cls;
+  const st = isel === null ? (state && state.vehicle ? "No node has sent IMU frames." : "No vehicle data yet.")
+    : !im ? "No IMU frames from this node." : "IMU " + (IMU_STATE[im.state] || "state " + im.state) + (ok ? "" : " (no motion data)");
+  if ($("imuState").textContent !== st) $("imuState").textContent = st;
+  const rpy = ok && Array.isArray(im.rpy) ? im.rpy.map((x) => x / 100) : null;
+  drawAtt(rpy && rpy[0], rpy && rpy[1], !!rpy);
+  drawCmp(rpy && rpy[2], !!rpy);
+  $("attTxt").textContent = rpy ? "Roll " + rpy[0].toFixed(1) + "°  Pitch " + rpy[1].toFixed(1) + "°" : "Roll --  Pitch --";
+  $("cmpTxt").textContent = rpy ? "Yaw " + rpy[2].toFixed(1) + "° " + compass(rpy[2]) : "Yaw --";
+  const bk = ok ? [im.rv_q, im.hdg_acc].join("|") : "";
+  if (bk !== keys.badges) {
+    keys.badges = bk;
+    const ab = $("attBadges"), cb = $("cmpBadges");
+    ab.replaceChildren(); cb.replaceChildren();
+    if (ok) {
+      ab.appendChild(accBadge("RV acc", im.rv_q));
+      const ha = isNum(im.hdg_acc) ? im.hdg_acc / 100 : null;
+      cb.appendChild(badge("Heading ±" + (ha === null ? "--" : ha.toFixed(1) + "°"), ha === null ? "mid" : ha <= 2 ? "ok" : ha <= 5 ? "mid" : "bad"));
+    }
+  }
+  // g-g from the local full-rate buffer (last 60 s)
+  const now = (state && state.now) || Date.now(), pts = [];
+  for (const s of hiBuf) {
+    if (s.t < now - 60000) continue;
+    const m = gi(s);
+    if (m && isNum(m.lx) && isNum(m.ly)) pts.push([m.lx, m.ly, s.t]);
+  }
+  const cur = ok && Array.isArray(im.lin) ? { lx: im.lin[0] / 100, ly: im.lin[1] / 100 } : null;
+  const pk = drawGG(ok ? cur : null, pts);
+  $("ggTxt").textContent = cur ? "X " + (cur.lx / G).toFixed(2) + " g   Y " + (cur.ly / G).toFixed(2) + " g" : "X --  Y --";
+  $("ggSub").textContent = "60 s peak " + (pts.length ? pk.toFixed(2) + " g" : "--") + (ok && isNum(im.lin_pk) ? "   1 s peak " + (im.lin_pk / 100 / G).toFixed(2) + " g" : "");
+}
+// slow part (<= 4 Hz): the numeric table and key/value list are rebuilt as DOM
+function renderMotionSlow() {
+  const im = imuNow(), ok = !!im && im.state === 2;
+  const tw = $("imuTbl");
+  const row = (name, v, k, d, unit) => {
+    const tr = el("tr", null, [el("td", { text: name })]);
+    for (let i = 0; i < 3; i++) tr.appendChild(el("td", { text: ok && Array.isArray(v) && isNum(v[i]) ? (v[i] * k).toFixed(d) : "--" }));
+    tr.appendChild(el("td", { text: unit })); return tr;
+  };
+  const t = el("table"), hr = el("tr");
+  ["", "X", "Y", "Z", "Unit"].forEach((h) => hr.appendChild(el("th", { scope: "col", text: h })));
+  t.appendChild(el("thead", null, [hr]));
+  t.appendChild(el("tbody", null, [row("Accel", im && im.acc, 0.01, 2, "m/s²"), row("Linear", im && im.lin, 0.01, 2, "m/s²"), row("Gyro", im && im.gyr, 0.1, 1, "deg/s")]));
+  tw.replaceChildren(t);
+  kvFill($("imuKv"), [
+    ["Linear peak (1 s)", ok && isNum(im.lin_pk) ? (im.lin_pk / 100).toFixed(2) + " m/s²" : "--"],
+    ["IMU age", im ? ageText(im.age_ms) : "--"],
+    ["State", im ? im.state + " (" + (IMU_STATE[im.state] || "?") + ")" : "--"],
+    ["Accuracy acc / gyr / rv", ok ? [im.acc_q, im.gyr_q, im.rv_q].map((q) => isNum(q) ? q : "-").join(" / ") + " (0..3)" : "--"],
+    ["Resets", im ? fmt(im.resets) : "--"], ["I2C errors", im ? fmt(im.i2c_err) : "--"],
+    ["Rate", im && isNum(im.hz) ? im.hz + " Hz" : "--"],
+  ]);
+}
+
+// ------------------------------------------------------------ mark
+function feedback(msg, cls) { const f = $("fb"); f.textContent = msg; f.className = cls || ""; }
+$("markForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const note = $("markNote").value.trim() || "mark";
+  try {
+    const r = await fetch("/api/mark", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ note: note }) });
+    const j = await r.json();
+    if (r.status === 200 && j && j.ok) { feedback("Mark logged: " + note, "good"); $("markNote").value = ""; pollHist(); }
+    else feedback("Mark failed", "err");
+  } catch (err) { feedback("Dashboard server unreachable.", "err"); }
+});
+document.addEventListener("keydown", (e) => {
+  if ((e.key === "m" || e.key === "M") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const t = e.target && e.target.tagName;
+    if (t === "INPUT" || t === "SELECT" || t === "TEXTAREA") return;
+    e.preventDefault(); $("markNote").focus();
+  }
+});
+
+// ------------------------------------------------------------ live stream + polling
+let keys = {};                          // render-skip keys (cleared to force a redraw)
+const evTimes = [];                     // performance.now() of recent stream events
+let evPerf = 0, es = null, esOpen = false, stTick = 0, retryT = 0;
+const ALL = 7, LIVE = 1, SLOW = 2, SHORT = 4;
+let need = 0, raf = 0, lastSlow = 0, lastShort = 0;
+const streamLive = () => esOpen && performance.now() - evPerf < 1500;
+function schedule(f) { need |= f; if (!raf) raf = requestAnimationFrame(frame); }
+function frame(ts) {
+  raf = 0;
+  const n = need; need = 0;
+  if (n & LIVE) {
+    syncSelector(); syncImuSelector(); renderHeader(); renderGps(); refreshAcc(); renderMotion();
+    if (!useSvg) { const lp = livePos(), k = lp ? lp.join(",") : ""; if (k !== keys.pos) { keys.pos = k; updateMap(); } }
+  }
+  if ((n & SLOW) || (n & LIVE && ts - lastSlow > 250)) { lastSlow = ts; renderNodes(); renderBase(); renderMotionSlow(); }
+  if ((n & SHORT) || (n & LIVE && ts - lastShort > 200)) { lastShort = ts; drawShortCharts(); }
+}
+function setServer(ok) { if (ok !== serverOk) { serverOk = ok; $("banner").style.display = ok ? "none" : "block"; } }
+function onEvent(e) {
+  let ev;
+  try { ev = JSON.parse(e.data); } catch (x) { return; }
+  evPerf = performance.now(); evTimes.push(evPerf);
+  state = Object.assign({}, state || {}, ev);
+  if (ev.s && ev.s.t > lastHiT) {
+    hiBuf.push(ev.s); lastHiT = ev.s.t;
+    const cut = ev.s.t - 62000; let k = 0;
+    while (k < hiBuf.length && hiBuf[k].t < cut) k++;
+    if (k) hiBuf.splice(0, k);
+  }
+  setServer(true); schedule(LIVE);
+}
+function connectStream() {
+  clearTimeout(retryT);
+  if (typeof EventSource === "undefined") return;     // polling fallback only
+  if (es) { try { es.close(); } catch (x) {} }
+  es = new EventSource("/api/stream");
+  es.onopen = () => { esOpen = true; seedHi(); };
+  es.onmessage = onEvent;
+  es.onerror = () => {
+    esOpen = false;
+    // the browser retries by itself while CONNECTING; after an HTTP error (e.g. 503 client cap) it gives up
+    if (es.readyState === 2) retryT = setTimeout(connectStream, 2000);
+  };
+}
+async function seedHi() {                // fill the 60 s buffer after (re)connecting
+  try {
+    const r = await fetch("/api/history?hi=1&since=" + lastHiT, { cache: "no-store" });
+    const j = await r.json();
+    if (j.samples) for (const s of j.samples) if (s.t > lastHiT) { hiBuf.push(s); lastHiT = s.t; }
+  } catch (e) {}
+}
+let busyS = false, busyH = false, busyT = false;
+async function pollState() {
+  if (busyS) return; busyS = true;
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    const j = await r.json(); setServer(true);
+    if (streamLive()) { state = Object.assign({}, state || {}, { base_status: j.base_status, stats: j.stats, uere: j.uere }); schedule(SLOW); }
+    else {                                // no stream: this is the whole data path (also the stale/down detection)
+      state = j; keys = {};
+      schedule(ALL);
+    }
+  } catch (e) { setServer(false); }
+  busyS = false;
+}
+async function pollHist() {
+  if (busyH) return; busyH = true;
+  try {
+    const r = await fetch("/api/history?since=" + lastT, { cache: "no-store" });
+    const j = await r.json();
+    if (j.samples && j.samples.length) {
+      for (const s of j.samples) samples.push(s);
+      lastT = j.samples[j.samples.length - 1].t;
+      if (samples.length > MAXKEEP) samples = samples.slice(-MAXKEEP);
+      if (!esOpen) for (const s of j.samples) if (s.t > lastHiT) { hiBuf.push(s); lastHiT = s.t; }   // keep the short charts alive without the stream
+      const cut = lastT - 62000; let k = 0;
+      while (k < hiBuf.length && hiBuf[k].t < cut) k++;
+      if (k) hiBuf.splice(0, k);
+    }
+    if (Array.isArray(j.marks)) {
+      for (const m of j.marks) if (!marks.some((x) => x.t === m.t && x.note === m.note)) marks.push(m);
+      const cut = Date.now() - 3600000 - 60000; marks = marks.filter((m) => m.t > cut);
+    }
+    setServer(true); drawCharts();
+  } catch (e) { setServer(false); }
+  busyH = false;
+}
+async function pollTrail() {
+  if (busyT || sel === null) return; busyT = true;
+  const node = sel;
+  try {
+    const tr = trails[node] || (trails[node] = { pts: [], next: 0, reset: false });
+    const r = await fetch("/api/trail?node=" + node + "&from=" + tr.next, { cache: "no-store" });
+    const j = await r.json();
+    if (j && Array.isArray(j.points)) {
+      if (j.start > tr.next) { tr.pts = []; tr.reset = true; } // server dropped points we never saw
+      for (const p of j.points) tr.pts.push(p);
+      tr.next = j.total;
+      if (tr.pts.length > 20000) { tr.pts = tr.pts.slice(-20000); tr.reset = true; }
+      if (node === sel) updateMap();
+    }
+    setServer(true);
+  } catch (e) { setServer(false); }
+  busyT = false;
+}
+// with a live stream /api/state is only needed for the base ECU panel (1 s); otherwise it is the fallback at 500 ms
+setInterval(() => { stTick++; if (streamLive() && stTick % 2) return; pollState(); }, 500);
+setInterval(pollHist, 1000);
+setInterval(pollTrail, 1000);
+setInterval(() => { if (streamLive()) renderAgeRate(); }, 200);
+pollState(); pollHist(); connectStream();
+})();
+</script>
+</body>
+</html>
