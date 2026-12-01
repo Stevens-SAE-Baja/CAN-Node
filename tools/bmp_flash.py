@@ -18,6 +18,9 @@ import termios
 import time
 
 FLASH_BASE = 0x08000000
+# MM6108 firmware store regions (ecu_platform/Core/Inc/mm_fw_store.h, flash_mmfw target): only an image lying wholly
+# inside one of them may be flashed there, and no other image may reach into them.
+STORE_REGIONS = [(0x080CC000, 0x08100000), (0x081CC000, 0x08200000)]
 
 
 class GdbRemote:
@@ -127,6 +130,13 @@ def main():
     args = ap.parse_args()
 
     image = open(args.bin, "rb").read()
+    erase_len = (len(image) + 0x1FFF) & ~0x1FFF         # whole 8 KB sectors (H503 and H563): never more than the image
+    end = args.addr + erase_len
+    for lo, hi in STORE_REGIONS:
+        inside = lo <= args.addr and end <= hi
+        if args.addr < hi and end > lo and not inside:
+            sys.exit(f"refusing: 0x{args.addr:08x}..0x{end:08x} overlaps the firmware store 0x{lo:08x}..0x{hi:08x} "
+                     "(app image too large, or wrong --addr)")
     port = args.port or find_port()
     g = GdbRemote(port)
     try:
@@ -151,7 +161,6 @@ def main():
         if not (r.startswith(b"T") or r.startswith(b"S")):
             sys.exit(f"attach failed: {r!r}")
 
-        erase_len = (len(image) + 0x1FFF) & ~0x1FFF         # H503: 8 KB sectors
         print(f"Erasing {erase_len // 1024} KB at 0x{args.addr:08x} ...")
         r = g.cmd(f"vFlashErase:{args.addr:x},{erase_len:x}", timeout=60)
         if r != b"OK":

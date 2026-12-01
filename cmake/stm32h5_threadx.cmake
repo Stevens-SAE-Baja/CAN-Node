@@ -1,4 +1,4 @@
-# Shared build rules for the STM32H5 + ThreadX boards (can_node/, ecu/).
+# Shared build rules for the STM32H5 + ThreadX boards (can_node/, vehicle_ecu/, base_station/).
 #
 # Usage, from a board's CMakeLists.txt after project():
 #   include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/stm32h5_threadx.cmake)
@@ -6,11 +6,13 @@
 #       DEVICE   STM32H563xx                       # CMSIS device define
 #       LINKER   <path to .ld>
 #       SOURCES  <startup .s, low-level .S, app .c files...>
+#       [INCLUDE_DIRS <dirs...>]                   # extra include dirs for every library (e.g. a shared
+#                                                  # platform's tx_user.h / stm32h5xx_hal_conf.h / fx_user.h)
 #       [FILEX])                                   # also build Azure/Eclipse FileX (third_party/filex);
-#                                                  # the board then supplies Core/Inc/fx_user.h
+#                                                  # the board then supplies fx_user.h
 #
-# Builds ThreadX and the ST HAL as static libraries for that board (each board has its own
-# Core/Inc with tx_user.h and stm32h5xx_hal_conf.h), links the .elf, writes .hex/.bin, and adds
+# Builds ThreadX and the ST HAL as static libraries for that board (tx_user.h and stm32h5xx_hal_conf.h are
+# found in the board's Core/Inc or in INCLUDE_DIRS), links the .elf, writes .hex/.bin, and adds
 # a `flash` target that programs the board through a Black Magic Probe (tools/bmp_flash.py).
 
 get_filename_component(STM32H5_REPO_ROOT ${CMAKE_CURRENT_LIST_DIR}/.. ABSOLUTE)
@@ -31,7 +33,7 @@ option(BMP_TPWR "Power the target from the probe (monitor tpwr enable) before fl
 find_package(Python3 COMPONENTS Interpreter)
 
 function(stm32h5_threadx_firmware TARGET)
-    cmake_parse_arguments(FW "FILEX" "DEVICE;LINKER" "SOURCES" ${ARGN})
+    cmake_parse_arguments(FW "FILEX" "DEVICE;LINKER" "SOURCES;INCLUDE_DIRS" ${ARGN})
     if(NOT FW_DEVICE OR NOT FW_LINKER OR NOT FW_SOURCES)
         message(FATAL_ERROR "stm32h5_threadx_firmware: DEVICE, LINKER and SOURCES are required")
     endif()
@@ -57,6 +59,7 @@ function(stm32h5_threadx_firmware TARGET)
     )
     target_include_directories(mcu_settings INTERFACE
         ${CMAKE_CURRENT_SOURCE_DIR}/Core/Inc
+        ${FW_INCLUDE_DIRS}
         ${THIRD_PARTY}/cmsis_core/Include
         ${THIRD_PARTY}/cmsis_device_h5/Include
         ${THIRD_PARTY}/stm32h5xx_hal_driver/Inc

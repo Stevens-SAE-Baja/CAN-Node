@@ -46,7 +46,10 @@ _Min_Stack_Size = 0x400; /* required amount of stack */
 MEMORY
 {
   RAM    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 32K
-  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 128K
+  /* OTA (CAN firmware update): the 128 KB flash is two 64 KB banks. The running image always executes from
+   * 0x08000000 and the update is written into the inactive bank, always at 0x08010000 (the SWAP_BANK option bit
+   * exchanges which physical bank sits at which address). So the image must fit in the first 64 KB. */
+  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 64K
 }
 
 /* Sections */
