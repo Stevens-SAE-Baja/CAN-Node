@@ -1,4 +1,3 @@
 set(APP_NODE_ID 0)
-set(APP_USE_GPS ON)
-set(APP_USE_IMU ON)
 set(APP_LOOP_MS 10)
+set(APP_DRIVERS gps bno086)     # ready-made drivers from can_node/drivers

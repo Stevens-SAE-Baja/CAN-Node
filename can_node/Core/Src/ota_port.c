@@ -30,7 +30,7 @@
 #endif
 
 #define OTA_THREAD_STACK_SIZE   1024U
-#define OTA_THREAD_PRIORITY     8U              /* above the can / led / gps / imu threads */
+#define OTA_THREAD_PRIORITY     8U              /* above the can and led threads */
 #define OTA_RX_QUEUE_LEN        32U             /* 32 frames = one 256 byte block */
 #define OTA_POLL_MS             100U
 #define OTA_FLASH_LOGICAL_INACT 0x08010000UL

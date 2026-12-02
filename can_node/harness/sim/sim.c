@@ -1,12 +1,15 @@
 /*
- * PC simulator for CAN node apps. Linked with an app, node_common.c and the app's optional sim_inputs.c.
- * Implements the node API with virtual time: the app runs as fast as the PC allows, and time only moves by the loop
- * period and node_sleep_ms() (plus 1 ms per 1000 node_millis() / node_pin_read() calls, so busy-wait loops end).
- * The rules follow the board firmware (harness/Src/node_board.c): channel gap, pin ownership, I2C/SPI needs IMU off.
+ * PC simulator for CAN node apps. Linked with an app, node_common.c, the app's optional sim_inputs.c and the device
+ * models of its drivers. Implements the node API with virtual time: the app runs as fast as the PC allows, and time
+ * only moves by the loop period and node_sleep_ms() / node_pin_wait() (plus 1 ms per 1000 node_millis() or
+ * node_pin_read() calls, so busy-wait loops end).
+ * The rules and log texts follow the board firmware (harness/Src): channel gap, pin claims, I2C, SPI, UART, tasks.
+ * Background tasks are real threads, but exactly one runs at a time (a baton), so the output is the same every run.
  */
 #define _POSIX_C_SOURCE 200809L
 
 #include <math.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -17,20 +20,18 @@
 #include "node_port.h"
 #include "sim.h"
 #include "can_proto.h"
-#include "gps.h"
-#include "imu.h"
 
-#if !defined(CAN_NODE_ID) || !defined(CAN_NODE_GPS) || !defined(CAN_NODE_IMU) || !defined(APP_LOOP_MS)
-#error "build the simulator with ./node sim (it passes CAN_NODE_ID, CAN_NODE_GPS, CAN_NODE_IMU, APP_LOOP_MS)"
-#endif
-#ifndef IMU_RATE_HZ
-#define IMU_RATE_HZ 50
+#if !defined(CAN_NODE_ID) || !defined(APP_LOOP_MS)
+#error "build the simulator with ./node sim (it passes CAN_NODE_ID, APP_LOOP_MS)"
 #endif
 #ifndef APP_NAME
 #define APP_NAME "app"
 #endif
+#ifndef APP_DRIVERS_TEXT
+#define APP_DRIVERS_TEXT "none"
+#endif
 
-#define HANG_SECONDS        5U          /* real time without a loop finishing */
+#define HANG_SECONDS        5U          /* real time without the running code giving the baton back */
 #define RX_QUEUE_LEN        16U
 #define BUSY_CALLS_PER_MS   1000U
 #define FRAME_BITS          130.0       /* classic CAN, 8 data bytes, with stuffing bits */
@@ -39,6 +40,12 @@
 #define I2C_NACK_LOG_MS     1000U
 #define COUNTER_STALE_US    2000000.0
 #define COUNTER_EDGE_CAP    1000        /* edges handled per simulated ms */
+#define UART_RING           512U        /* like the board: bytes buffered for the app */
+#define UART_BURST_MAX      128U        /* bytes one ms can carry at the highest baud rate (921600) */
+#define TASK_STACK_BYTES    (1024U * 1024U)
+#define TASK_NAME_MAX       15U
+#define MAX_DEVICES         8U
+#define COUNTER_MAX_GAP_US  500000U
 
 static const char *const pin_names[NODE_PIN_COUNT] = {
     "PIN_SCK", "PIN_MISO", "PIN_MOSI", "PIN_CS0", "PIN_CS1", "PIN_CS2"
@@ -67,17 +74,57 @@ void node_port_log_line(const char *line, size_t len)
     say("LOG", "%.*s", (int)len, line);
 }
 
-/* ---- the app and its calls ---- */
+
+/* ---- who runs: the app thread and the background tasks, one at a time ---- */
+
+struct ctx {
+    const char *name;                   /* the task's name; NULL for the app thread */
+    void      (*entry)(void);
+    uint32_t    wake;                   /* may run once now_ms has reached this */
+    bool        dead;                   /* the task's entry() returned */
+};
+
+/* Slot 0 is the app thread (user_setup, user_loop, user_on_can). Tasks follow in the order they were started. The
+ * first ready one in this order runs, so user_loop goes first when it is due at the same ms as a task. */
+static struct ctx ctxs[1U + NODE_TASKS_MAX] = { { NULL, NULL, 0U, false } };
+static uint32_t ctx_count = 1U;
+static struct ctx *volatile owner = &ctxs[0];      /* holds the baton: the only code that runs */
+static pthread_mutex_t baton_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t baton_cond = PTHREAD_COND_INITIALIZER;
+
+static volatile const char *user_call = "user_setup";      /* what the app thread is in, for the hang message */
+static uint32_t user_call_start_ms;
+static bool in_user, slow_warned;
+static uint32_t sim_loops;
+
+static void tick(void);
+static void finish(void) __attribute__((noreturn));
 
 void __attribute__((weak)) user_on_can(const struct node_can_msg *msg)
 {
     (void)msg;
 }
 
-static volatile const char *user_call = "user_setup";      /* what is running, for the hang message */
-static uint32_t user_call_start_ms;
-static bool in_user, slow_warned;
-static uint32_t sim_loops;
+static void hang_handler(int sig)
+{
+    static const char tail[] = "never returned: is there an endless loop?\n";
+    static const char task_tail[] = " never called node_sleep_ms() or node_pin_wait(): is there an endless loop?\n";
+    const struct ctx *c = owner;
+    (void)sig;
+
+    if (c->name == NULL) {
+        const char *name = (const char *)user_call;
+
+        if (write(STDOUT_FILENO, name, strlen(name)) < 0 || write(STDOUT_FILENO, "() ", 3) < 0 ||
+            write(STDOUT_FILENO, tail, sizeof(tail) - 1U) < 0) {
+            /* nothing more to do */
+        }
+    } else if (write(STDOUT_FILENO, "task ", 5) < 0 || write(STDOUT_FILENO, c->name, strlen(c->name)) < 0 ||
+               write(STDOUT_FILENO, task_tail, sizeof(task_tail) - 1U) < 0) {
+        /* nothing more to do */
+    }
+    _exit(2);
+}
 
 static void enter_user(const char *name)
 {
@@ -85,7 +132,6 @@ static void enter_user(const char *name)
     in_user = true;
     user_call_start_ms = now_ms;
     slow_warned = false;
-    alarm(HANG_SECONDS);
 }
 
 static void leave_user(void)
@@ -93,15 +139,149 @@ static void leave_user(void)
     in_user = false;
 }
 
-static void hang_handler(int sig)
+static void pass_baton(struct ctx *to)
 {
-    static const char tail[] = "() never returned: is there an endless loop?\n";
-    (void)sig;
-    const char *name = (const char *)user_call;
-    if (write(STDOUT_FILENO, name, strlen(name)) < 0 || write(STDOUT_FILENO, tail, sizeof(tail) - 1U) < 0) {
-        /* nothing more to do */
+    pthread_mutex_lock(&baton_mutex);
+    owner = to;
+    pthread_cond_broadcast(&baton_cond);
+    pthread_mutex_unlock(&baton_mutex);
+}
+
+static void wait_baton(const struct ctx *me)
+{
+    pthread_mutex_lock(&baton_mutex);
+    while (owner != me) {
+        pthread_cond_wait(&baton_cond, &baton_mutex);
     }
-    _exit(2);
+    pthread_mutex_unlock(&baton_mutex);
+    alarm(HANG_SECONDS);                /* whoever has the baton now has this long to give it back */
+}
+
+/* The first code that is ready to run. When nobody is, simulated time moves on until somebody is. */
+static struct ctx *choose(void)
+{
+    for (;;) {
+        if (now_ms >= end_ms) {
+            finish();
+        }
+        for (uint32_t i = 0; i < ctx_count; i++) {
+            if (!ctxs[i].dead && ctxs[i].wake <= now_ms) {
+                return &ctxs[i];
+            }
+        }
+        tick();
+    }
+}
+
+/* Give the baton away until simulated time reaches wake and this code is the first in line again. */
+static void wait_until(uint32_t wake)
+{
+    struct ctx *me = owner;
+
+    me->wake = wake;
+    for (;;) {
+        struct ctx *next = choose();
+
+        if (next == me) {
+            return;
+        }
+        pass_baton(next);
+        wait_baton(me);
+    }
+}
+
+/* ---- node_lock ---- */
+
+static struct ctx *lock_owner;
+static uint32_t lock_depth;
+static bool lock_sleep_warned;
+
+static void drop_lock_if_held(const char *what)
+{
+    if (lock_owner == owner) {
+        node_log("%s() ended while it still held node_lock(): call node_unlock() for every node_lock()", what);
+        lock_owner = NULL;
+        lock_depth = 0U;
+    }
+}
+
+void node_lock(void)
+{
+    struct ctx *me = owner;
+
+    while (lock_owner != NULL && lock_owner != me) {
+        wait_until(now_ms + 1U);        /* the holder slept: it should not have, but the board waits too */
+    }
+    lock_owner = me;
+    lock_depth++;
+}
+
+void node_unlock(void)
+{
+    if (lock_owner != owner) {
+        node_log("node_unlock() without node_lock() in the same place");
+        return;
+    }
+    if (--lock_depth == 0U) {
+        lock_owner = NULL;
+    }
+}
+
+/* Sleeping while holding the lock makes everybody who needs it wait: say so, once. */
+static void check_sleep_with_lock(const char *call)
+{
+    if (lock_owner == owner && !lock_sleep_warned) {
+        lock_sleep_warned = true;
+        node_log("%s() while holding node_lock(): everybody who needs the lock waits. Call node_unlock() first", call);
+    }
+}
+
+/* ---- tasks ---- */
+
+static void *task_main(void *arg)
+{
+    struct ctx *me = arg;
+
+    wait_baton(me);
+    me->entry();
+    drop_lock_if_held(me->name);
+    me->dead = true;
+    pass_baton(choose());               /* the app thread never ends, so somebody is always there */
+    return NULL;
+}
+
+bool node_task_start(const char *name, void (*entry)(void))
+{
+    static char names[NODE_TASKS_MAX][TASK_NAME_MAX + 1U];
+    pthread_attr_t attr;
+    pthread_t thread;
+    struct ctx *c;
+
+    if (entry == NULL) {
+        node_log("node_task_start: no function given");
+        return false;
+    }
+    if (ctx_count > NODE_TASKS_MAX) {
+        node_log("node_task_start: at most %u tasks", (unsigned)NODE_TASKS_MAX);
+        return false;
+    }
+    c = &ctxs[ctx_count];
+    snprintf(names[ctx_count - 1U], sizeof(names[0]), "%s", (name != NULL) ? name : "");
+    c->name = names[ctx_count - 1U];
+    c->entry = entry;
+    c->wake = now_ms;
+    c->dead = false;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, TASK_STACK_BYTES);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&thread, &attr, task_main, c) != 0) {
+        pthread_attr_destroy(&attr);
+        node_log("node_task_start: no memory for the task");
+        return false;
+    }
+    pthread_attr_destroy(&attr);
+    ctx_count++;
+    return true;
 }
 
 /* ---- CAN ---- */
@@ -328,6 +508,7 @@ static void deliver_rx(void)
         rx_tail++;
         enter_user("user_on_can");
         user_on_can(&m);
+        drop_lock_if_held("user_on_can");
         leave_user();
     }
 }
@@ -337,9 +518,22 @@ uint32_t node_id(void)
     return CAN_NODE_ID;
 }
 
+
+/* ---- device models ---- */
+
+static const struct sim_device *devices[MAX_DEVICES];
+static uint32_t device_count;
+
+void sim_device_add(const struct sim_device *dev)
+{
+    if (device_count < MAX_DEVICES) {
+        devices[device_count++] = dev;
+    }
+}
+
 /* ---- pins ---- */
 
-enum pin_use { USE_NONE, USE_GPIO, USE_COUNTER, USE_SPI_CS, USE_SPI_BUS };
+enum pin_use { USE_NONE, USE_GPIO, USE_COUNTER, USE_SPI_CS, USE_SPI_BUS, USE_UART };
 
 static struct {
     enum pin_use       use;
@@ -348,41 +542,56 @@ static struct {
     bool               warned;
 } pins[NODE_PIN_COUNT];
 
-static bool spi_ready, i2c_ready;
-
 static bool pin_valid(enum node_pin pin)
 {
     if ((unsigned)pin >= (unsigned)NODE_PIN_COUNT) {
-        node_log("pin %d does not exist (use PIN_SCK .. PIN_CS2)", (int)pin);
+        static bool warned;
+
+        if (!warned) {
+            warned = true;
+            node_log("bad pin number %u", (unsigned)pin);
+        }
         return false;
     }
     return true;
 }
 
-/* The GPS driver owns CS0/CS1 and the IMU driver MISO/MOSI. Logs and returns true if the pin is taken. */
-static bool driver_owns(enum node_pin pin)
+static const char *use_name(enum pin_use use)
 {
-    const char *who = NULL, *opt = NULL;
+    switch (use) {
+    case USE_COUNTER:   return "the pulse counter";
+    case USE_SPI_CS:
+    case USE_SPI_BUS:   return "SPI";
+    case USE_UART:      return "the UART";
+    default:            return "node_pin_mode()";
+    }
+}
 
-    if ((pin == PIN_CS0 || pin == PIN_CS1) && CAN_NODE_GPS) {
-        who = "GPS";
-        opt = "APP_USE_GPS";
-    } else if ((pin == PIN_MISO || pin == PIN_MOSI) && CAN_NODE_IMU) {
-        who = "IMU";
-        opt = "APP_USE_IMU";
+/* A pin belongs to one thing at a time. Asking again for the same thing is fine (what = the new use). */
+static bool available(enum node_pin pin, enum pin_use what)
+{
+    if (pins[pin].use != USE_NONE && pins[pin].use != what) {
+        node_log("%s is already used by %s", pin_names[pin], use_name(pins[pin].use));
+        return false;
     }
-    if (who != NULL) {
-        node_log("%s is used by the %s driver: set %s OFF in app.cmake", pin_names[pin], who, opt);
+    return true;
+}
+
+static bool claim(enum node_pin pin, enum pin_use what)
+{
+    if (!available(pin, what)) {
+        return false;
     }
-    return who != NULL;
+    pins[pin].use = what;
+    return true;
 }
 
 /* Log a pin problem once per pin: these calls are usually in a loop. */
-static void warn_once(enum node_pin pin, const char *what, const char *fix)
+static void warn_once(enum node_pin pin, const char *what)
 {
     if (!pins[pin].warned) {
         pins[pin].warned = true;
-        node_log("%s: %s %s", pin_names[pin], what, fix);
+        node_log("%s: %s", pin_names[pin], what);
     }
 }
 
@@ -391,9 +600,29 @@ static void print_pin(enum node_pin pin)
     say("PIN", "%s = %s", pin_names[pin], pins[pin].level ? "high" : "low");
 }
 
+static void set_output_level(enum node_pin pin, bool high)
+{
+    pins[pin].level = high;
+    print_pin(pin);
+    for (uint32_t i = 0; i < device_count; i++) {
+        if (devices[i]->pin_write != NULL) {
+            devices[i]->pin_write(pin, high);
+        }
+    }
+}
+
 enum node_pin_mode sim_pin_mode(enum node_pin pin)
 {
     return ((unsigned)pin < (unsigned)NODE_PIN_COUNT) ? pins[pin].mode : NODE_INPUT;
+}
+
+bool sim_pin_output(enum node_pin pin, bool *level)
+{
+    if ((unsigned)pin >= (unsigned)NODE_PIN_COUNT || pins[pin].use != USE_GPIO || pins[pin].mode != NODE_OUTPUT) {
+        return false;
+    }
+    *level = pins[pin].level;
+    return true;
 }
 
 bool __attribute__((weak)) sim_pin(enum node_pin pin, uint32_t ms)
@@ -421,39 +650,63 @@ bool __attribute__((weak)) sim_spi(enum node_pin cs, const uint8_t *tx, uint8_t 
     return false;
 }
 
+size_t __attribute__((weak)) sim_uart(uint32_t ms, uint8_t *out, size_t max)
+{
+    (void)ms; (void)out; (void)max;
+    return 0U;
+}
+
+void __attribute__((weak)) sim_uart_tx(const uint8_t *data, size_t len)
+{
+    (void)data; (void)len;
+}
+
 void __attribute__((weak)) sim_every_ms(uint32_t ms)
 {
     (void)ms;
 }
 
-/* Does a pin in a busy loop make time pass? Every 1000 calls cost 1 ms. */
-static void advance(uint32_t ms);
+/* A pin a device drives wins over the app's sim_pin(). */
+static bool pin_value(enum node_pin pin)
+{
+    bool level;
+
+    for (uint32_t i = 0; i < device_count; i++) {
+        if (devices[i]->pin_read != NULL && devices[i]->pin_read(pin, &level)) {
+            return level;
+        }
+    }
+    return sim_pin(pin, now_ms);
+}
+
+/* Does a call in a busy loop make time pass? Every 1000 calls cost 1 ms. */
 static void busy_call(void)
 {
     static uint32_t calls;
 
     if (++calls >= BUSY_CALLS_PER_MS) {
         calls = 0U;
-        advance(1U);
+        wait_until(now_ms + 1U);
     }
 }
 
 bool node_pin_mode(enum node_pin pin, enum node_pin_mode mode)
 {
-    if (!pin_valid(pin) || driver_owns(pin)) {
+    if (!pin_valid(pin)) {
         return false;
     }
-    if (pins[pin].use == USE_COUNTER || pins[pin].use == USE_SPI_CS || pins[pin].use == USE_SPI_BUS) {
-        node_log("%s is already used by a %s", pin_names[pin],
-                 (pins[pin].use == USE_COUNTER) ? "pulse counter" : "SPI bus");
+    if ((unsigned)mode > (unsigned)NODE_OUTPUT) {
+        node_log("%s: unknown pin mode", pin_names[pin]);
         return false;
     }
     bool was_output = pins[pin].use == USE_GPIO && pins[pin].mode == NODE_OUTPUT;
-    pins[pin].use = USE_GPIO;
+
+    if (!claim(pin, USE_GPIO)) {
+        return false;
+    }
     pins[pin].mode = mode;
     if (mode == NODE_OUTPUT && !was_output) {
-        pins[pin].level = false;
-        print_pin(pin);
+        set_output_level(pin, false);   /* a new output starts low */
     }
     return true;
 }
@@ -463,30 +716,20 @@ void node_pin_write(enum node_pin pin, bool high)
     if (!pin_valid(pin)) {
         return;
     }
-    if (driver_owns(pin)) {
-        return;
-    }
     if (pins[pin].use != USE_GPIO || pins[pin].mode != NODE_OUTPUT) {
-        warn_once(pin, "node_pin_write() has no effect:", "call node_pin_mode(pin, NODE_OUTPUT) first");
+        warn_once(pin, "write ignored, call node_pin_mode(pin, NODE_OUTPUT) first");
         return;
     }
     if (pins[pin].level != high) {
-        pins[pin].level = high;
-        print_pin(pin);
+        set_output_level(pin, high);
     }
 }
 
-bool node_pin_read(enum node_pin pin)
+/* The level of a pin that is not an output. Logs and gives false for a pin nobody set up. */
+static bool pin_level(enum node_pin pin, const char *what)
 {
-    busy_call();
-    if (!pin_valid(pin)) {
-        return false;
-    }
-    if (driver_owns(pin)) {
-        return false;
-    }
     if (pins[pin].use == USE_NONE) {
-        warn_once(pin, "node_pin_read() gives false:", "call node_pin_mode() first");
+        warn_once(pin, what);
         return false;
     }
     if (pins[pin].use == USE_GPIO && pins[pin].mode == NODE_OUTPUT) {
@@ -495,9 +738,33 @@ bool node_pin_read(enum node_pin pin)
     if (pins[pin].use == USE_SPI_CS) {
         return true;
     }
-    return sim_pin(pin, now_ms);
+    return pin_value(pin);
 }
 
+bool node_pin_read(enum node_pin pin)
+{
+    busy_call();
+    return pin_valid(pin) && pin_level(pin, "read gives false, call node_pin_mode() first");
+}
+
+bool node_pin_wait(enum node_pin pin, bool high, uint32_t timeout_ms)
+{
+    uint32_t start_ms = now_ms;
+
+    if (!pin_valid(pin)) {
+        return false;
+    }
+    check_sleep_with_lock("node_pin_wait");
+    for (;;) {
+        if (pin_level(pin, "wait gives false, call node_pin_mode() first") == high) {
+            return true;
+        }
+        if (now_ms - start_ms >= timeout_ms) {
+            return false;
+        }
+        wait_until(now_ms + 1U);        /* looks once per ms, like the board */
+    }
+}
 /* ---- pulse counter ---- */
 
 struct counter {
@@ -512,12 +779,11 @@ static struct counter counters[NODE_PIN_COUNT];
 
 bool node_counter_begin(enum node_pin pin, uint32_t min_gap_us)
 {
-    if (!pin_valid(pin) || driver_owns(pin)) {
+    if (!pin_valid(pin) || !available(pin, USE_COUNTER)) {
         return false;
     }
-    if (pins[pin].use == USE_COUNTER || pins[pin].use == USE_SPI_CS || pins[pin].use == USE_SPI_BUS) {
-        node_log("%s is already used by a %s", pin_names[pin],
-                 (pins[pin].use == USE_COUNTER) ? "pulse counter" : "SPI bus");
+    if (min_gap_us > COUNTER_MAX_GAP_US) {
+        node_log("node_counter_begin: min_gap_us can be at most %u", (unsigned)COUNTER_MAX_GAP_US);
         return false;
     }
     pins[pin].use = USE_COUNTER;
@@ -561,7 +827,7 @@ static bool counter_ready(enum node_pin pin)
         return false;
     }
     if (!counters[pin].active) {
-        warn_once(pin, "no pulse counter:", "call node_counter_begin() first");
+        warn_once(pin, "node_counter_begin() first");
         return false;
     }
     return true;
@@ -601,16 +867,48 @@ float node_counter_hz(enum node_pin pin)
     return (float)c->last_hz;
 }
 
+
 /* ---- I2C ---- */
 
-bool node_i2c_begin(void)
+static struct {
+    bool                ready;
+    bool                log_errors;
+    enum node_i2c_error last;
+} i2c = { false, true, NODE_I2C_OK };
+
+bool node_i2c_begin(uint32_t hz)
 {
-    if (CAN_NODE_IMU) {
-        node_log("I2C needs the IMU driver off: set APP_USE_IMU OFF in app.cmake");
+    if (hz != 100000U && hz != 400000U) {
+        node_log("node_i2c_begin: hz must be 100000 or 400000");
+        i2c.last = NODE_I2C_BUS_ERROR;
         return false;
     }
-    i2c_ready = true;
+    i2c.ready = true;
+    i2c.last = NODE_I2C_OK;
     return true;
+}
+
+enum node_i2c_error node_i2c_last_error(void)
+{
+    return i2c.last;
+}
+
+void node_i2c_log_errors(bool on)
+{
+    i2c.log_errors = on;
+}
+
+static bool i2c_answer(uint8_t addr, const uint8_t *tx, size_t ntx, uint8_t *rx, size_t nrx)
+{
+    if (sim_i2c(addr, tx, ntx, rx, nrx)) {
+        return true;
+    }
+    for (uint32_t i = 0; i < device_count; i++) {
+        if (devices[i]->i2c != NULL && devices[i]->i2c(addr, tx, ntx, rx, nrx)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool i2c_do(uint8_t addr, const uint8_t *tx, size_t ntx, uint8_t *rx, size_t nrx)
@@ -618,27 +916,30 @@ static bool i2c_do(uint8_t addr, const uint8_t *tx, size_t ntx, uint8_t *rx, siz
     static uint32_t warned_ms;
     static bool warned_not_begun;
 
-    if (!i2c_ready) {
+    i2c.last = NODE_I2C_BUS_ERROR;
+    if (!i2c.ready) {
         if (!warned_not_begun) {
             warned_not_begun = true;
             node_log("I2C: call node_i2c_begin() first");
         }
         return false;
     }
-    if ((ntx > 0U && tx == NULL) || (nrx > 0U && rx == NULL) || addr > 0x7FU) {
-        node_log("I2C: bad arguments (address 0x%02X, %u bytes out, %u in)", addr, (unsigned)ntx, (unsigned)nrx);
+    if ((ntx > 0U && tx == NULL) || (nrx > 0U && rx == NULL) || addr > 0x7FU || ntx > 65535U || nrx > 65535U) {
+        node_log("I2C: the address is 7 bits (0..0x7F) and at most 65535 bytes at a time");
         return false;
     }
     if (nrx > 0U) {
         memset(rx, 0, nrx);
     }
-    if (!sim_i2c(addr, tx, ntx, rx, nrx)) {
-        if (warned_ms == 0U || now_ms - warned_ms >= I2C_NACK_LOG_MS) {
+    if (!i2c_answer(addr, tx, ntx, rx, nrx)) {
+        i2c.last = NODE_I2C_NO_ANSWER;
+        if (i2c.log_errors && (warned_ms == 0U || now_ms - warned_ms >= I2C_NACK_LOG_MS)) {
             warned_ms = now_ms + 1U;
-            node_log("I2C: no answer from address 0x%02X", addr);
+            node_log("I2C: no answer from address 0x%02x", (unsigned)addr);
         }
         return false;
     }
+    i2c.last = NODE_I2C_OK;
     return true;
 }
 
@@ -666,38 +967,41 @@ bool node_i2c_read_regs(uint8_t addr, uint8_t first_reg, uint8_t *data, size_t l
 
 /* ---- SPI ---- */
 
-bool node_spi_begin(enum node_pin cs)
+static struct {
+    uint32_t hz[NODE_PIN_COUNT];        /* per chip select: what node_spi_begin() was given */
+    uint32_t mode[NODE_PIN_COUNT];
+} spi;
+
+bool node_spi_begin(enum node_pin cs, uint32_t hz, uint32_t mode)
 {
-    if (CAN_NODE_IMU) {
-        node_log("SPI needs PIN_MISO and PIN_MOSI: set APP_USE_IMU OFF in app.cmake");
-        return false;
-    }
-    if (!pin_valid(cs) || driver_owns(cs)) {
+    if (!pin_valid(cs)) {
         return false;
     }
     if (cs == PIN_SCK || cs == PIN_MISO || cs == PIN_MOSI) {
         node_log("%s is an SPI data pin: use PIN_CS0, PIN_CS1 or PIN_CS2 as chip select", pin_names[cs]);
         return false;
     }
-    if (pins[cs].use == USE_SPI_CS) {
-        return true;
-    }
-    if (pins[cs].use != USE_NONE && pins[cs].use != USE_GPIO) {
-        node_log("%s is already used by a pulse counter", pin_names[cs]);
+    if (hz < 10000U || hz > 1000000U || mode > 3U) {
+        node_log("node_spi_begin: hz must be 10000..1000000 and mode 0..3");
         return false;
     }
-    for (enum node_pin p = PIN_SCK; p <= PIN_MOSI; p++) {
-        if (pins[p].use != USE_NONE && pins[p].use != USE_SPI_BUS) {
-            node_log("%s is already used: SPI needs it", pin_names[p]);
-            return false;
-        }
-        pins[p].use = USE_SPI_BUS;
+    if (!available(cs, USE_SPI_CS) || !available(PIN_SCK, USE_SPI_BUS) || !available(PIN_MISO, USE_SPI_BUS) ||
+        !available(PIN_MOSI, USE_SPI_BUS)) {
+        return false;
     }
     pins[cs].use = USE_SPI_CS;
+    for (enum node_pin p = PIN_SCK; p <= PIN_MOSI; p++) {
+        pins[p].use = USE_SPI_BUS;
+    }
+    bool first = spi.hz[cs] == 0U;
+
+    spi.hz[cs] = hz;
+    spi.mode[cs] = mode;
     pins[cs].mode = NODE_OUTPUT;
-    pins[cs].level = true;              /* chip select idles high */
-    spi_ready = true;
-    print_pin(cs);
+    if (first) {
+        pins[cs].level = true;          /* chip select idles high */
+        print_pin(cs);
+    }
     return true;
 }
 
@@ -710,8 +1014,8 @@ bool node_spi_transfer(enum node_pin cs, const uint8_t *tx, uint8_t *rx, size_t 
     if (!pin_valid(cs)) {
         return false;
     }
-    if (!spi_ready || pins[cs].use != USE_SPI_CS) {
-        warn_once(cs, "node_spi_transfer failed:", "call node_spi_begin() for this chip select first");
+    if (pins[cs].use != USE_SPI_CS) {
+        node_log("node_spi_transfer: call node_spi_begin(%s) first", pin_names[cs]);
         return false;
     }
     if (len == 0U) {
@@ -743,152 +1047,100 @@ bool node_spi_transfer(enum node_pin cs, const uint8_t *tx, uint8_t *rx, size_t 
     return true;
 }
 
-/* ---- GPS and IMU ---- */
+/* ---- UART ---- */
 
-#define SIM_PI           3.14159265358979323846
-#define CIRCLE_RADIUS_M  100.0
-#define CIRCLE_SPEED_MPS 5.0
-#define GPS_LAT0_DEG     40.0
-#define GPS_LON0_DEG     -86.0
+static struct {
+    bool     begun;
+    uint32_t baud;
+    double   credit;                    /* bytes the line could carry so far: the baud rate sets the pace */
+    uint8_t  ring[UART_RING];
+    uint32_t head, tail;                /* the app reads at tail */
+    uint32_t errors;                    /* bytes lost because the app did not read fast enough */
+} uart;
 
-bool __attribute__((weak)) sim_gps(uint32_t ms, struct node_gps *out)
+bool node_uart_begin(uint32_t baud)
 {
-    double theta = CIRCLE_SPEED_MPS / CIRCLE_RADIUS_M * (double)ms / 1000.0;    /* radians travelled */
-    double east_m = CIRCLE_RADIUS_M * sin(theta);
-    double north_m = CIRCLE_RADIUS_M * (1.0 - cos(theta));
-
-    if (ms < 2000U) {
-        return false;                   /* no fix yet */
+    if (baud < 1200U || baud > 921600U) {
+        node_log("node_uart_begin: baud must be 1200..921600");
+        return false;
     }
-    out->lat_deg = GPS_LAT0_DEG + north_m / 111320.0;
-    out->lon_deg = GPS_LON0_DEG + east_m / (111320.0 * cos(GPS_LAT0_DEG * SIM_PI / 180.0));
-    out->altitude_m = 180.0f;
-    out->speed_mps = (float)CIRCLE_SPEED_MPS;
-    out->course_deg = (float)fmod(90.0 - theta * 180.0 / SIM_PI + 3600.0 * 1000.0, 360.0);
-    out->satellites = 9U;
+    if (!available(PIN_CS0, USE_UART) || !available(PIN_CS1, USE_UART)) {
+        return false;
+    }
+    pins[PIN_CS0].use = USE_UART;
+    pins[PIN_CS1].use = USE_UART;
+    uart.baud = baud;
+    uart.begun = true;                  /* again: only the speed changes */
     return true;
 }
 
-bool __attribute__((weak)) sim_imu(uint32_t ms, struct node_imu *out)
+static void uart_tick(void)
 {
-    double t = (double)ms / 1000.0;
-    double centripetal = CIRCLE_SPEED_MPS * CIRCLE_SPEED_MPS / CIRCLE_RADIUS_M;
-    double omega_dps = CIRCLE_SPEED_MPS / CIRCLE_RADIUS_M * 180.0 / SIM_PI;
-    /* a little vibration so a filter has something to do */
-    double vx = 0.3 * sin(t * 40.0), vy = 0.2 * sin(t * 25.0 + 1.0), vz = 0.2 * sin(t * 31.0 + 2.0);
+    uint8_t buf[UART_BURST_MAX];
+    size_t allowed, n;
 
-    out->linear_accel[0] = (float)vx;
-    out->linear_accel[1] = (float)(centripetal + vy);
-    out->linear_accel[2] = (float)vz;
-    out->accel[0] = out->linear_accel[0];
-    out->accel[1] = out->linear_accel[1];
-    out->accel[2] = (float)(9.81 + vz);
-    out->gyro[0] = 0.0f;
-    out->gyro[1] = 0.0f;
-    out->gyro[2] = (float)omega_dps;
+    uart.credit += (double)(uart.begun ? uart.baud : 9600U) / 10000.0;      /* 10 bits a byte, per ms */
+    allowed = (size_t)uart.credit;
+    if (allowed > sizeof(buf)) {
+        allowed = sizeof(buf);
+    }
+    uart.credit -= (double)allowed;     /* a device with nothing to say wastes the time, like a real line */
+    n = sim_uart(now_ms, buf, allowed);
+    if (n > allowed) {
+        n = allowed;
+    }
+    for (uint32_t i = 0; i < device_count && n < allowed; i++) {
+        if (devices[i]->uart != NULL) {
+            n += devices[i]->uart(buf + n, allowed - n);
+        }
+    }
+    for (size_t i = 0; uart.begun && i < n; i++) {
+        if (uart.head - uart.tail >= UART_RING) {
+            uart.errors++;
+        } else {
+            uart.ring[uart.head++ % UART_RING] = buf[i];
+        }
+    }
+}
+
+bool node_uart_write(const void *data, size_t len)
+{
+    if (!uart.begun) {
+        node_log("UART: call node_uart_begin() first");
+        return false;
+    }
+    if (data == NULL && len > 0U) {
+        return false;
+    }
+    /* The call returns when the last byte is out: 10 bits per byte take time. Other code runs meanwhile. */
+    wait_until(now_ms + (uint32_t)(((uint64_t)len * 10000U + uart.baud - 1U) / uart.baud));
+    sim_uart_tx(data, len);
+    for (uint32_t i = 0; i < device_count; i++) {
+        if (devices[i]->uart_tx != NULL) {
+            devices[i]->uart_tx(data, len);
+        }
+    }
     return true;
 }
 
-bool node_gps_read(struct node_gps *out)
+size_t node_uart_read(void *data, size_t max)
 {
-    static bool warned;
+    uint8_t *out = data;
+    size_t n = 0;
 
-    if (!CAN_NODE_GPS) {
-        if (!warned) {
-            warned = true;
-            node_log("GPS is off: set APP_USE_GPS ON in app.cmake");
-        }
-        return false;
+    busy_call();
+    if (!uart.begun) {
+        return 0U;
     }
-    return out != NULL && sim_gps(now_ms, out);
+    while (n < max && uart.tail != uart.head) {
+        out[n++] = uart.ring[uart.tail++ % UART_RING];
+    }
+    return n;
 }
 
-bool node_imu_read(struct node_imu *out)
+uint32_t node_uart_errors(void)
 {
-    static bool warned;
-
-    if (!CAN_NODE_IMU) {
-        if (!warned) {
-            warned = true;
-            node_log("IMU is off: set APP_USE_IMU ON in app.cmake");
-        }
-        return false;
-    }
-    return out != NULL && sim_imu(now_ms, out);
-}
-
-/* The drivers' snapshots, made from sim_gps() / sim_imu() for apps that read the driver data directly. */
-
-#define SIM_UTC_START_S     (12U * 3600U)       /* the simulated GPS clock starts at 12:00:00 UTC, 1 Dec 2026 */
-#define SIM_DATE_DDMMYY     11226U
-#define SIM_HDOP_X100       90U
-#define SIM_HEADING_ACC_X100 150U
-#define Q14_ONE             16384.0f
-
-static int32_t scaled(double v, double scale)
-{
-    return (int32_t)lround(v * scale);
-}
-
-static int16_t scaled16(float v, float scale)
-{
-    float x = v * scale;
-
-    return (x > 32767.0f) ? (int16_t)32767 : (x < -32768.0f) ? (int16_t)-32768 : (int16_t)lroundf(x);
-}
-
-/* A receiver that sends one RMC a second; the fix is the one sim_gps() gives. */
-void gps_get_snapshot(struct gps_fix_snapshot *s)
-{
-    static bool have_fix_ever;
-    static uint32_t last_fix_ms;
-    struct node_gps g;
-    uint32_t sec = now_ms / 1000U;
-    uint32_t t = (SIM_UTC_START_S + sec) % 86400U;
-    bool fix = sim_gps(now_ms, &g);
-
-    memset(s, 0, sizeof(*s));
-    s->rmc_count = sec;
-    s->utc_hhmmss = (t / 3600U) * 10000U + (t / 60U % 60U) * 100U + t % 60U;
-    s->date_ddmmyy = SIM_DATE_DDMMYY;
-    if (fix) {
-        have_fix_ever = true;
-        last_fix_ms = sec * 1000U;
-        s->fix_valid = 1U;
-        s->fix_quality = 1U;
-        s->satellites = g.satellites;
-        s->hdop_x100 = SIM_HDOP_X100;
-        s->lat_e7 = (int32_t)scaled(g.lat_deg, 1e7);
-        s->lon_e7 = (int32_t)scaled(g.lon_deg, 1e7);
-        s->alt_cm = scaled(g.altitude_m, 100.0);
-        s->speed_mmps = scaled(g.speed_mps, 1000.0);
-        s->course_x100 = (uint32_t)scaled(g.course_deg, 100.0);
-    }
-    s->have_fix_ever = have_fix_ever;
-    s->last_fix_ms = last_fix_ms;
-}
-
-/* The sensor delivers a sample per IMU_RATE_HZ; the orientation is always "no rotation" (unit quaternion). */
-void imu_get_snapshot(struct imu_snapshot *s)
-{
-    struct node_imu m;
-    bool running = sim_imu(now_ms, &m);
-    uint32_t count = running ? (uint32_t)((uint64_t)now_ms * IMU_RATE_HZ / 1000U) + 1U : 0U;
-
-    memset(s, 0, sizeof(*s));
-    s->state = running ? IMU_STATE_RUNNING : IMU_STATE_ABSENT;
-    if (!running) {
-        return;
-    }
-    for (uint32_t k = 0; k < 3U; k++) {
-        s->accel[k] = scaled16(m.accel[k], 100.0f);
-        s->lin[k] = scaled16(m.linear_accel[k], 100.0f);
-        s->gyro[k] = scaled16(m.gyro[k], 10.0f);
-    }
-    s->quat[3] = (int16_t)Q14_ONE;
-    s->accel_acc = s->lin_acc = s->gyro_acc = s->quat_acc = 3U;
-    s->heading_acc_x100 = SIM_HEADING_ACC_X100;
-    s->accel_count = s->lin_count = s->gyro_count = s->quat_count = count;
+    return uart.errors;
 }
 
 /* ---- LED ---- */
@@ -910,6 +1162,7 @@ void node_led_auto(void)
         say("LED", "auto (base firmware)");
     }
 }
+
 
 /* ---- time ---- */
 
@@ -942,7 +1195,7 @@ static void finish(void)
     printf("bus load of this node: about %.0f %% of a 500 kbit/s bus (app %.0f frames/s, heartbeat %.0f frame/s)\n",
            load, app_fps, base_fps);
     if (load > BUS_LOAD_HINT_PCT) {
-        printf("hint: that is a lot for a bus shared with other nodes. Send less often, or lower the IMU rate.\n");
+        printf("hint: that is a lot for a bus shared with other nodes. Send less often.\n");
     }
     if (rx_dropped > 0U) {
         printf("hint: %u received messages were dropped: user_loop() is too slow\n", (unsigned)rx_dropped);
@@ -951,26 +1204,30 @@ static void finish(void)
     exit(0);
 }
 
-/* Move virtual time forward one millisecond at a time, so the CAN gap, pulses and scripted events stay in step. */
-static void advance(uint32_t ms)
+/* Move virtual time forward one millisecond, so the CAN gap, pulses, devices and scripted events stay in step. */
+static void tick(void)
 {
-    for (uint32_t i = 0; i < ms; i++) {
-        if (now_ms >= end_ms) {
-            finish();
+    if (now_ms >= end_ms) {
+        finish();
+    }
+    now_ms++;
+    sim_every_ms(now_ms);
+    for (uint32_t i = 0; i < device_count; i++) {
+        if (devices[i]->tick != NULL) {
+            devices[i]->tick(now_ms);
         }
-        now_ms++;
-        sim_every_ms(now_ms);
-        for (enum node_pin p = PIN_SCK; p < NODE_PIN_COUNT; p++) {
-            if (counters[p].active) {
-                counter_tick(p);
-            }
+    }
+    uart_tick();
+    for (enum node_pin p = PIN_SCK; p < NODE_PIN_COUNT; p++) {
+        if (counters[p].active) {
+            counter_tick(p);
         }
-        can_pass();
-        if (in_user && !slow_warned && now_ms - user_call_start_ms >= 2000U &&
-            strcmp((const char *)user_call, "user_setup") != 0) {
-            slow_warned = true;
-            say("SIM", "%s() has run for 2 s without returning: return from it and it will be called again", user_call);
-        }
+    }
+    can_pass();
+    if (in_user && !slow_warned && now_ms - user_call_start_ms >= 2000U &&
+        strcmp((const char *)user_call, "user_setup") != 0) {
+        slow_warned = true;
+        say("SIM", "%s() has run for 2 s without returning: return from it and it will be called again", user_call);
     }
 }
 
@@ -982,7 +1239,8 @@ uint32_t node_millis(void)
 
 void node_sleep_ms(uint32_t ms)
 {
-    advance(ms);
+    check_sleep_with_lock("node_sleep_ms");
+    wait_until(now_ms + ms);
 }
 
 /* ---- main ---- */
@@ -1012,28 +1270,29 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGALRM, hang_handler);
+    alarm(HANG_SECONDS);
 
-    say("SIM", "app %s, node %u, GPS %s, IMU %s, loop %u ms, %.1f s", APP_NAME, (unsigned)CAN_NODE_ID,
-        CAN_NODE_GPS ? "on" : "off", CAN_NODE_IMU ? "on" : "off", (unsigned)APP_LOOP_MS, seconds);
+    say("SIM", "app %s, node %u, drivers %s, loop %u ms, %.1f s", APP_NAME, (unsigned)CAN_NODE_ID, APP_DRIVERS_TEXT,
+        (unsigned)APP_LOOP_MS, seconds);
 
     node_log("app %s, node id %u", APP_NAME, (unsigned)CAN_NODE_ID);       /* same first line as the board */
     enter_user("user_setup");
     user_setup();
+    drop_lock_if_held("user_setup");
     leave_user();
 
     uint32_t due_ms = now_ms;
-    while (now_ms < end_ms) {
+    for (;;) {
         deliver_rx();
         enter_user("user_loop");
         user_loop();
+        drop_lock_if_held("user_loop");
         leave_user();
         sim_loops++;
         due_ms += APP_LOOP_MS;
         if (due_ms < now_ms) {
             due_ms = now_ms;            /* ran late: do not try to catch up */
         }
-        advance(due_ms - now_ms);
+        wait_until(due_ms);             /* the tasks run meanwhile; finish() ends the program at the last ms */
     }
-    finish();
-    return 0;
 }

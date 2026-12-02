@@ -1,17 +1,26 @@
 /*
- * telemetry_node: the vehicle's GPS and IMU node. It reads the drivers and sends their data as the standard frames of
- * common/Inc/can_proto.h (types 1..9); the base firmware only sends the heartbeat and carries the frames.
+ * telemetry_node: the vehicle's GPS and IMU node. It runs the gps and bno086 drivers (user-level code, see
+ * can_node/drivers) and sends their data as the standard frames of common/Inc/can_proto.h (types 1..9); the base
+ * firmware only sends the heartbeat and carries the frames. What it sends is set in config.h.
  *
  * The app decides WHEN a frame is due, frames.c builds the bytes, node_telemetry_send() hands them over:
  *   GPS  POS + VEL for each new position (after the first fix), STAT + TIME with it or at least once a second
- *   IMU  ACCEL, LINACC, GYRO, QUAT every 1000 / IMU_RATE_HZ ms while the sensor runs, STAT once a second
+ *   IMU  ACCEL, LINACC, GYRO, QUAT every 1000 / TELEMETRY_IMU_RATE_HZ ms while the sensor runs, STAT once a second
+ * The LED shows the GPS fix: 500 ms on / 500 ms off without a fix, 900 / 100 with one.
  * Copy this app if your node should send GPS or IMU frames. Other apps send no such frames on their own.
  */
 #include "node_api.h"
 #include "node_telemetry.h"
+#include "config.h"
 #include "frames.h"
 
-#if CAN_NODE_GPS
+/* The driver and the CAN protocol each define the sensor states: they must stay the same. */
+_Static_assert(IMU_STATE_ABSENT == CAN_IMU_STATE_ABSENT, "IMU_STATE_ABSENT differs from can_proto.h");
+_Static_assert(IMU_STATE_INIT == CAN_IMU_STATE_INIT, "IMU_STATE_INIT differs from can_proto.h");
+_Static_assert(IMU_STATE_RUNNING == CAN_IMU_STATE_RUNNING, "IMU_STATE_RUNNING differs from can_proto.h");
+_Static_assert(IMU_STATE_ERROR == CAN_IMU_STATE_ERROR, "IMU_STATE_ERROR differs from can_proto.h");
+
+#if TELEMETRY_GPS
 
 static uint32_t gps_last_rmc;           /* position counter of the last group, a change = a new position */
 static uint32_t gps_last_group_ms;
@@ -37,6 +46,7 @@ static void gps_step(uint32_t now)
     struct gps_fix_snapshot g;
 
     gps_get_snapshot(&g);
+    node_led(g.fix_valid ? (now % 1000U) < 900U : (now % 1000U) < 500U);    /* the base LED pattern, done here */
     bool fresh = (g.rmc_count != gps_last_rmc);
 
     if (!fresh && (now - gps_last_group_ms) < CAN_DATA_GPS_MAX_GAP_MS) {
@@ -47,11 +57,11 @@ static void gps_step(uint32_t now)
     gps_send_group(&g, now, fresh && g.have_fix_ever);      /* no position before the first fix */
 }
 
-#endif /* CAN_NODE_GPS */
+#endif /* TELEMETRY_GPS */
 
-#if CAN_NODE_IMU
+#if TELEMETRY_IMU
 
-#define IMU_PERIOD_MS       (1000U / IMU_RATE_HZ)
+#define IMU_PERIOD_MS       (1000U / TELEMETRY_IMU_RATE_HZ)
 
 static uint32_t imu_next_sample_ms;
 static uint32_t imu_next_stat_ms;
@@ -95,7 +105,7 @@ static void imu_step(uint32_t now)
     if (!sample_due && !stat_due) {
         return;
     }
-    imu_get_snapshot(&s);
+    bno086_get_snapshot(&s);
     if (sample_due) {
         imu_next_sample_ms += IMU_PERIOD_MS;
         if (reached(now, imu_next_sample_ms)) {
@@ -107,33 +117,36 @@ static void imu_step(uint32_t now)
     }
     if (stat_due) {                                         /* also while the sensor is missing: it says so */
         imu_next_stat_ms += CAN_DATA_IMU_STAT_MS;
-        frame_imu_stat(&s, IMU_RATE_HZ, d);
+        frame_imu_stat(&s, TELEMETRY_IMU_RATE_HZ, d);
         node_telemetry_send(CAN_DATA_IMU_STAT, d);
     }
 }
 
-#endif /* CAN_NODE_IMU */
+#endif /* TELEMETRY_IMU */
 
 void user_setup(void)
 {
-#if CAN_NODE_GPS
+#if TELEMETRY_GPS
     struct gps_fix_snapshot g;
 
+    gps_begin();
     gps_get_snapshot(&g);
     gps_last_rmc = g.rmc_count;                             /* a position from before the start is not new */
     gps_last_group_ms = node_millis();
 #endif
-#if CAN_NODE_IMU
+#if TELEMETRY_IMU
+    bno086_begin(TELEMETRY_IMU_RATE_HZ);
     imu_next_sample_ms = imu_next_stat_ms = node_millis();
 #endif
 }
 
 void user_loop(void)
 {
-#if CAN_NODE_GPS
+#if TELEMETRY_GPS
+    gps_poll();
     gps_step(node_millis());
 #endif
-#if CAN_NODE_IMU
+#if TELEMETRY_IMU
     imu_step(node_millis());
 #endif
 }

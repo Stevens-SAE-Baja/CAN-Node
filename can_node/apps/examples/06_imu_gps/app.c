@@ -2,9 +2,14 @@
  * 06_imu_gps: smooth the IMU, read the GPS, send the peak once a second.
  * It reads the sideways acceleration, filters it, and reports its peak.
  * Channel 0: a = largest sideways acceleration in g over the last second, b = GPS speed in km/h (-1 = no fix).
- * Mount the board with x pointing forward, then y is sideways. The base firmware also sends raw IMU and GPS data.
+ * Mount the board with x pointing forward, then y is sideways.
+ * The sensor drivers are user-level code: app.cmake lists them (APP_DRIVERS gps bno086), the app starts them
+ * with gps_begin() and bno086_begin(), and calls gps_poll() in every loop. The firmware knows no sensors.
+ * To send the raw GPS and IMU frames of the vehicle protocol instead, see apps/telemetry_node.
  */
 #include "node_api.h"
+#include "gps.h"
+#include "bno086.h"
 
 #define MS2_PER_G       9.80665f
 #define FILTER_ALPHA    0.1f            /* low-pass: smaller = smoother but slower to follow */
@@ -27,20 +32,23 @@ static float absolute(float value)
 
 static float gps_speed_kmh(void)
 {
-    struct node_gps gps;
+    struct gps_data gps;
 
-    return node_gps_read(&gps) ? gps.speed_mps * 3.6f : -1.0f;
+    return gps_read(&gps) ? gps.speed_mps * 3.6f : -1.0f;
 }
 
 void user_setup(void)
 {
+    gps_begin();                        /* serial port on J4: PIN_CS0 and PIN_CS1 */
+    bno086_begin(50);                   /* 50 samples per second; uses I2C (J5), PIN_MISO and PIN_MOSI, and a task */
 }
 
 void user_loop(void)
 {
-    struct node_imu imu;
+    struct bno086_data imu;
 
-    if (node_imu_read(&imu)) {
+    gps_poll();                         /* reads the serial bytes that arrived; call it in every loop */
+    if (bno086_read(&imu)) {
         filtered_g = low_pass(filtered_g, imu.linear_accel[1] / MS2_PER_G, FILTER_ALPHA);
         if (absolute(filtered_g) > peak_g) {
             peak_g = absolute(filtered_g);

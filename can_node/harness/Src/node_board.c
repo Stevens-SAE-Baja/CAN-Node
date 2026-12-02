@@ -1,10 +1,11 @@
 /*
- * The app API (harness/Inc/node_api.h) on the board: the app thread, log buffer, LED, CAN channels, header pins, pulse
- * counter, I2C, bit-banged SPI and the GPS / IMU readers. node_common.c (shared with the PC simulator) supplies
- * node_log and the CAN pack / unpack helpers on top of node_port_log_line() and node_port_can_send() below.
+ * The app API (harness/Inc/node_api.h) on the board: the app thread, log buffer, LED, CAN channels, background tasks.
+ * Header pins, the pulse counter and SPI are in node_pins.c, I2C and the UART in node_bus.c. node_common.c (shared
+ * with the PC simulator) supplies node_log and the CAN pack / unpack helpers on top of node_port_log_line() and
+ * node_port_can_send() below.
  *
  * The app thread runs at priority 20, below every base thread (wdg 12 is the next one up), so slow or stuck app code
- * cannot stop CAN, the firmware update or the watchdog. The pins PB3..PB8 (header J4) are driven with the HAL.
+ * cannot stop CAN, the firmware update or the watchdog. App tasks run at 21, below the app thread.
  */
 #include "main.h"
 #include "can_proto.h"
@@ -12,12 +13,6 @@
 #include "node_port.h"
 #include "node_board.h"
 #include "tx_api.h"
-#if CAN_NODE_GPS
-#include "gps.h"
-#endif
-#if CAN_NODE_IMU
-#include "imu.h"
-#endif
 
 #ifndef CAN_NODE_ID
 #define CAN_NODE_ID             0U
@@ -31,17 +26,15 @@
 
 #define APP_STACK_SIZE          3072U
 #define APP_PRIORITY            20U             /* below wdg (12), the lowest base thread */
+#define TASK_STACK_SIZE         2048U
+#define TASK_PRIORITY           21U             /* below the app thread: tasks run while user_loop() sleeps */
+#define TASK_SLICE_TICKS        5U              /* two tasks of the same priority take turns */
+#define TASK_NAME_LEN           12U             /* what node_fault.c keeps of a thread name */
 #define APP_STUCK_MS            2000U
 #define RX_RING_LEN             16U
 #define LOG_MAGIC               0x4C4F4731U
 #define LOG_SIZE                2048U           /* power of two */
 #define LOG_LINE_MAX            119U            /* node_log cuts at this length */
-#define I2C_TIMEOUT_MS          50U
-#define I2C_TIMING              0x90F6687CUL    /* 100 kHz, PRESC 9 at 250 MHz: derivation in Core/Src/imu.c */
-#define SPI_HZ                  300000U
-#define COUNTER_MAX_GAP_US      500000U
-#define COUNTER_LONG_MS         1000U           /* an edge this long after the last one is never "too close" */
-#define COUNTER_ZERO_MS         2000U
 
 #define MS_TO_TICKS(ms)  ((ULONG)(((ms) * TX_TIMER_TICKS_PER_SECOND) / 1000UL))
 
@@ -149,9 +142,12 @@ bool node_app_stuck(void)
 
 void node_sleep_ms(uint32_t ms)
 {
-    bool was_in = in_user;
+    /* Only the app thread counts as "in user code": a task sleeping must not touch the stuck detection. */
+    bool was_in = in_user && tx_thread_identify() == &app_thread;
 
-    in_user = false;
+    if (was_in) {
+        in_user = false;
+    }
     if (ms == 0U) {
         tx_thread_relinquish();
     } else {
@@ -246,7 +242,7 @@ static void dwt_init(void)
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 }
 
-static void delay_cycles(uint32_t n)
+void node_delay_cycles(uint32_t n)
 {
     uint32_t t0 = DWT->CYCCNT;
 
@@ -254,9 +250,86 @@ static void delay_cycles(uint32_t n)
     }
 }
 
+/* ---- Background tasks and the lock ---- */
+
+static TX_MUTEX user_lock;                      /* TX_INHERIT: a task holding it cannot block user_loop() for long */
+static TX_THREAD task_thread[NODE_TASKS_MAX];
+static char task_name[NODE_TASKS_MAX][TASK_NAME_LEN];
+static void (*task_fn[NODE_TASKS_MAX])(void);
+static uint32_t task_count;
+
+uint32_t node_thread_slot(void)
+{
+    TX_THREAD *me = tx_thread_identify();
+
+    for (uint32_t i = 0; i < task_count; i++) {
+        if (me == &task_thread[i]) {
+            return i + 1U;
+        }
+    }
+    return 0;
+}
+
+void node_lock(void)
+{
+    (void)tx_mutex_get(&user_lock, TX_WAIT_FOREVER);
+}
+
+void node_unlock(void)
+{
+    (void)tx_mutex_put(&user_lock);
+}
+
+static void task_entry(ULONG i)
+{
+    task_fn[i]();                               /* returning is fine: the task just ends */
+}
+
+bool node_task_start(const char *name, void (*entry)(void))
+{
+    /* The stacks are only here, so the linker drops all of them when no app starts a task. */
+    static ULONG stack[NODE_TASKS_MAX][TASK_STACK_SIZE / sizeof(ULONG)];
+    uint32_t i;
+
+    if (entry == NULL) {
+        node_log("node_task_start: no function given");
+        return false;
+    }
+    node_lock();
+    i = task_count;
+    if (i >= NODE_TASKS_MAX) {
+        node_unlock();
+        node_log("node_task_start: at most %u tasks", (unsigned)NODE_TASKS_MAX);
+        return false;
+    }
+    for (uint32_t k = 0; k + 1U < TASK_NAME_LEN; k++) {
+        task_name[i][k] = (name != NULL) ? name[k] : '\0';
+        if (task_name[i][k] == '\0') {
+            break;
+        }
+    }
+    task_name[i][TASK_NAME_LEN - 1U] = '\0';
+    task_fn[i] = entry;
+    task_count = i + 1U;                        /* before the task can run: node_thread_slot() must know it */
+    if (tx_thread_create(&task_thread[i], task_name[i], task_entry, i, stack[i], sizeof(stack[i]),
+                         TASK_PRIORITY, TASK_PRIORITY, TASK_SLICE_TICKS, TX_AUTO_START) != TX_SUCCESS) {
+        task_count = i;
+        node_unlock();
+        node_log("node_task_start: could not start the task");
+        return false;
+    }
+    node_unlock();
+    return true;
+}
+
 void node_app_create(void)
 {
     dwt_init();
+    if (tx_mutex_create(&user_lock, "lock", TX_INHERIT) != TX_SUCCESS) {
+        Error_Handler();
+    }
+    node_pins_create();
+    node_bus_create();
     if (tx_thread_create(&app_thread, "app", app_thread_entry, 0,
                          app_stack, sizeof(app_stack),
                          APP_PRIORITY, APP_PRIORITY,
@@ -317,638 +390,3 @@ bool node_can_listen(uint32_t from_node, uint32_t channel)
     }
     return true;
 }
-
-/* ---- GPS and IMU ---- */
-
-bool node_gps_read(struct node_gps *out)
-{
-#if CAN_NODE_GPS
-    struct gps_fix_snapshot s;
-
-    gps_get_snapshot(&s);
-    if (!s.fix_valid || !s.have_fix_ever || (uint32_t)(node_millis() - s.last_fix_ms) >= 3000U) {
-        return false;
-    }
-    out->lat_deg = (double)s.lat_e7 / 1e7;
-    out->lon_deg = (double)s.lon_e7 / 1e7;
-    out->altitude_m = (float)s.alt_cm / 100.0f;
-    out->speed_mps = (float)s.speed_mmps / 1000.0f;
-    out->course_deg = (float)s.course_x100 / 100.0f;
-    out->satellites = s.satellites;
-    return true;
-#else
-    (void)out;
-    return false;
-#endif
-}
-
-bool node_imu_read(struct node_imu *out)
-{
-#if CAN_NODE_IMU
-    struct imu_snapshot s;
-
-    imu_get_snapshot(&s);
-    if (s.state != IMU_STATE_RUNNING || s.accel_count == 0U) {
-        return false;
-    }
-    for (uint32_t i = 0; i < 3U; i++) {
-        out->accel[i] = (float)s.accel[i] * 0.01f;
-        out->linear_accel[i] = (float)s.lin[i] * 0.01f;
-        out->gyro[i] = (float)s.gyro[i] * 0.1f;
-    }
-    return true;
-#else
-    (void)out;
-    return false;
-#endif
-}
-
-/* ---- Pins PB3..PB8 on header J4 ---- */
-
-enum pin_use { USE_NONE, USE_COUNTER, USE_SPI };
-
-static const struct {
-    uint16_t    bit;
-    const char *name;
-    const char *owner;                          /* which enabled driver owns the pin, or NULL */
-} pin_tab[NODE_PIN_COUNT] = {
-    { GPIO_PIN_3, "PIN_SCK",  NULL },
-    { GPIO_PIN_4, "PIN_MISO", CAN_NODE_IMU ? "the IMU driver: set APP_USE_IMU OFF in app.cmake" : NULL },
-    { GPIO_PIN_5, "PIN_MOSI", CAN_NODE_IMU ? "the IMU driver: set APP_USE_IMU OFF in app.cmake" : NULL },
-    { GPIO_PIN_6, "PIN_CS0",  CAN_NODE_GPS ? "the GPS driver: set APP_USE_GPS OFF in app.cmake" : NULL },
-    { GPIO_PIN_7, "PIN_CS1",  CAN_NODE_GPS ? "the GPS driver: set APP_USE_GPS OFF in app.cmake" : NULL },
-    { GPIO_PIN_8, "PIN_CS2",  NULL },
-};
-
-static struct {
-    uint8_t configured;                         /* node_pin_mode() or a counter / SPI claimed it */
-    uint8_t output;
-    uint8_t use;
-} pin_st[NODE_PIN_COUNT];
-static uint32_t pin_warned;                     /* bit per pin: its read / write complaint has been logged */
-static bool bad_pin_warned;
-
-#define PIN_PORT    GPIOB
-
-static bool pin_valid(uint32_t pin)
-{
-    if (pin < NODE_PIN_COUNT) {
-        return true;
-    }
-    if (!bad_pin_warned) {
-        bad_pin_warned = true;
-        node_log("bad pin number %u", (unsigned)pin);
-    }
-    return false;
-}
-
-static void pin_warn_once(uint32_t pin, const char *what)
-{
-    if ((pin_warned & (1UL << pin)) == 0U) {
-        pin_warned |= 1UL << pin;
-        if (pin_tab[pin].owner != NULL) {
-            node_log("%s is used by %s", pin_tab[pin].name, pin_tab[pin].owner);
-        } else {
-            node_log("%s: %s", pin_tab[pin].name, what);
-        }
-    }
-}
-
-/* Can the app take this pin for `use`? Logs why not. */
-static bool pin_claim_ok(uint32_t pin, enum pin_use use)
-{
-    if (pin_tab[pin].owner != NULL) {
-        node_log("%s is used by %s", pin_tab[pin].name, pin_tab[pin].owner);
-        return false;
-    }
-    if (pin_st[pin].use != USE_NONE && pin_st[pin].use != use) {
-        node_log("%s is already used by a %s", pin_tab[pin].name, pin_st[pin].use == USE_SPI ? "SPI bus" : "pulse counter");
-        return false;
-    }
-    return true;
-}
-
-static void pin_config(uint32_t pin, uint32_t mode, uint32_t pull)
-{
-    GPIO_InitTypeDef g = {0};
-
-    __HAL_RCC_GPIOB_CLK_ENABLE();
-    g.Pin = pin_tab[pin].bit;
-    g.Mode = mode;
-    g.Pull = pull;
-    g.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(PIN_PORT, &g);
-}
-
-static void pin_set(uint32_t pin, bool high)
-{
-    PIN_PORT->BSRR = high ? (uint32_t)pin_tab[pin].bit : ((uint32_t)pin_tab[pin].bit << 16);
-}
-
-bool node_pin_mode(enum node_pin pin, enum node_pin_mode mode)
-{
-    if (!pin_valid((uint32_t)pin)) {
-        return false;
-    }
-    if (!pin_claim_ok((uint32_t)pin, USE_NONE)) {          /* also refuses a pin a counter or SPI is using */
-        return false;
-    }
-    switch (mode) {
-    case NODE_INPUT:
-        pin_config(pin, GPIO_MODE_INPUT, GPIO_NOPULL);
-        break;
-    case NODE_INPUT_PULLUP:
-        pin_config(pin, GPIO_MODE_INPUT, GPIO_PULLUP);
-        break;
-    case NODE_INPUT_PULLDOWN:
-        pin_config(pin, GPIO_MODE_INPUT, GPIO_PULLDOWN);
-        break;
-    case NODE_OUTPUT:
-        pin_config(pin, GPIO_MODE_OUTPUT_PP, GPIO_NOPULL);
-        break;
-    default:
-        node_log("%s: unknown pin mode", pin_tab[pin].name);
-        return false;
-    }
-    pin_st[pin].configured = 1;
-    pin_st[pin].output = (mode == NODE_OUTPUT);
-    return true;
-}
-
-void node_pin_write(enum node_pin pin, bool high)
-{
-    if (!pin_valid((uint32_t)pin)) {
-        return;
-    }
-    if (pin_tab[pin].owner != NULL || !pin_st[pin].output || pin_st[pin].use != USE_NONE) {
-        pin_warn_once((uint32_t)pin, "write ignored, call node_pin_mode(pin, NODE_OUTPUT) first");
-        return;
-    }
-    pin_set((uint32_t)pin, high);
-}
-
-bool node_pin_read(enum node_pin pin)
-{
-    if (!pin_valid((uint32_t)pin)) {
-        return false;
-    }
-    if (pin_tab[pin].owner != NULL || !pin_st[pin].configured) {
-        pin_warn_once((uint32_t)pin, "read gives false, call node_pin_mode() first");
-        return false;
-    }
-    return (PIN_PORT->IDR & pin_tab[pin].bit) != 0U;
-}
-
-/* ---- Pulse counter: EXTI lines 3..8 = PB3..PB8, falling edge, timestamps from the cycle counter ---- */
-
-static struct {
-    volatile uint32_t edges;                    /* accepted edges since begin */
-    volatile uint32_t first_t, first_ms;        /* the first edge */
-    volatile uint32_t last_t, last_ms;          /* the latest edge: DWT cycles and HAL ms */
-    uint32_t gap_cycles;                        /* edges closer than this are bounce */
-    uint32_t ref_edges, ref_t, ref_ms;          /* node_counter_hz(): the edge the last call ended on */
-    bool     ref_valid;
-    float    hz;                                /* last measured rate */
-} ctr[NODE_PIN_COUNT];
-
-static void counter_edge(uint32_t pin)
-{
-    uint32_t bit = 1UL << (pin + 3U);
-    uint32_t t, ms;
-
-    if ((EXTI->FPR1 & bit) == 0U) {
-        return;
-    }
-    EXTI->FPR1 = bit;
-    t = DWT->CYCCNT;
-    ms = HAL_GetTick();
-    /* The cycle counter wraps every 17 s: after a long pause only the ms count can tell this edge is not bounce. */
-    if (ctr[pin].edges != 0U && (uint32_t)(ms - ctr[pin].last_ms) < COUNTER_LONG_MS &&
-        (uint32_t)(t - ctr[pin].last_t) < ctr[pin].gap_cycles) {
-        return;
-    }
-    if (ctr[pin].edges == 0U) {
-        ctr[pin].first_t = t;
-        ctr[pin].first_ms = ms;
-    }
-    ctr[pin].last_t = t;
-    ctr[pin].last_ms = ms;
-    ctr[pin].edges++;
-}
-
-void EXTI3_IRQHandler(void) { counter_edge(0); }
-void EXTI4_IRQHandler(void) { counter_edge(1); }
-#if !CAN_NODE_IMU
-void EXTI5_IRQHandler(void) { counter_edge(2); }        /* with the IMU on, imu.c owns this one (INT) */
-#endif
-void EXTI6_IRQHandler(void) { counter_edge(3); }
-void EXTI7_IRQHandler(void) { counter_edge(4); }
-void EXTI8_IRQHandler(void) { counter_edge(5); }
-
-bool node_counter_begin(enum node_pin pin, uint32_t min_gap_us)
-{
-    IRQn_Type irq;
-
-    if (!pin_valid((uint32_t)pin) || !pin_claim_ok((uint32_t)pin, USE_COUNTER)) {
-        return false;
-    }
-    if (min_gap_us > COUNTER_MAX_GAP_US) {
-        node_log("node_counter_begin: min_gap_us can be at most %u", (unsigned)COUNTER_MAX_GAP_US);
-        return false;
-    }
-    irq = (IRQn_Type)((uint32_t)EXTI3_IRQn + (uint32_t)pin);
-    HAL_NVIC_DisableIRQ(irq);
-    for (uint32_t i = 0; i < sizeof(ctr[0]); i++) {
-        ((volatile uint8_t *)&ctr[pin])[i] = 0;
-    }
-    ctr[pin].gap_cycles = min_gap_us * (SystemCoreClock / 1000000U);
-    pin_config((uint32_t)pin, GPIO_MODE_IT_FALLING, GPIO_PULLUP);
-    EXTI->FPR1 = 1UL << ((uint32_t)pin + 3U);
-    HAL_NVIC_SetPriority(irq, 7, 0);
-    HAL_NVIC_EnableIRQ(irq);
-    pin_st[pin].use = USE_COUNTER;
-    pin_st[pin].configured = 1;
-    pin_st[pin].output = 0;
-    return true;
-}
-
-static bool counter_active(enum node_pin pin, const char *fn)
-{
-    if (!pin_valid((uint32_t)pin)) {
-        return false;
-    }
-    if (pin_st[pin].use != USE_COUNTER) {
-        pin_warn_once((uint32_t)pin, fn);
-        return false;
-    }
-    return true;
-}
-
-uint32_t node_counter_read(enum node_pin pin)
-{
-    if (!counter_active(pin, "node_counter_begin() first")) {
-        return 0;
-    }
-    return ctr[pin].edges;
-}
-
-float node_counter_hz(enum node_pin pin)
-{
-    uint32_t e, lt, lms, ft, fms, now_t, now_ms, de;
-    float f = (float)SystemCoreClock;
-    TX_INTERRUPT_SAVE_AREA
-
-    if (!counter_active(pin, "node_counter_begin() first")) {
-        return 0.0f;
-    }
-    TX_DISABLE
-    e = ctr[pin].edges;
-    lt = ctr[pin].last_t;
-    lms = ctr[pin].last_ms;
-    ft = ctr[pin].first_t;
-    fms = ctr[pin].first_ms;
-    now_t = DWT->CYCCNT;
-    now_ms = HAL_GetTick();
-    TX_RESTORE
-
-    if (e == 0U) {
-        return 0.0f;
-    }
-    if (!ctr[pin].ref_valid) {                  /* measure from the first edge: one edge alone says nothing */
-        ctr[pin].ref_valid = true;
-        ctr[pin].ref_edges = 1U;
-        ctr[pin].ref_t = ft;
-        ctr[pin].ref_ms = fms;
-    }
-    de = e - ctr[pin].ref_edges;
-    if (de != 0U) {
-        /* de intervals between the last edge of the previous call and the last edge now */
-        uint32_t dms = lms - ctr[pin].ref_ms;
-        uint32_t dt = lt - ctr[pin].ref_t;
-
-        if (dms >= 8000U) {                     /* too long for the cycle counter: use ms */
-            ctr[pin].hz = (float)de * 1000.0f / (float)dms;
-        } else if (dt != 0U) {
-            ctr[pin].hz = (float)de * f / (float)dt;
-        }
-        ctr[pin].ref_edges = e;
-        ctr[pin].ref_t = lt;
-        ctr[pin].ref_ms = lms;
-    }
-    if ((uint32_t)(now_ms - lms) >= COUNTER_ZERO_MS) {
-        return 0.0f;
-    }
-    {   /* without a new edge the rate cannot be higher than one pulse per time since the last one */
-        uint32_t since = now_t - lt;
-        float limit = (since != 0U) ? f / (float)since : ctr[pin].hz;
-
-        return (ctr[pin].hz < limit) ? ctr[pin].hz : limit;
-    }
-}
-
-/* ---- SPI: bit-banged, mode 0, MSB first, SCK PB3, MISO PB4, MOSI PB5 ---- */
-
-static bool spi_ready;
-static uint32_t spi_cs_mask;
-
-bool node_spi_begin(enum node_pin cs)
-{
-    if (!pin_valid((uint32_t)cs)) {
-        return false;
-    }
-    if (CAN_NODE_IMU) {
-        node_log("SPI needs PIN_MISO and PIN_MOSI: set APP_USE_IMU OFF in app.cmake");
-        return false;
-    }
-    if (cs == PIN_SCK || cs == PIN_MISO || cs == PIN_MOSI) {
-        node_log("%s is an SPI data pin: use PIN_CS0, PIN_CS1 or PIN_CS2 as chip select", pin_tab[cs].name);
-        return false;
-    }
-    if (!pin_claim_ok((uint32_t)cs, USE_SPI) || !pin_claim_ok(PIN_SCK, USE_SPI) ||
-        !pin_claim_ok(PIN_MISO, USE_SPI) || !pin_claim_ok(PIN_MOSI, USE_SPI)) {
-        return false;
-    }
-    if (!spi_ready) {
-        pin_set(PIN_SCK, false);
-        pin_set(PIN_MOSI, false);
-        pin_config(PIN_SCK, GPIO_MODE_OUTPUT_PP, GPIO_NOPULL);
-        pin_config(PIN_MOSI, GPIO_MODE_OUTPUT_PP, GPIO_NOPULL);
-        pin_config(PIN_MISO, GPIO_MODE_INPUT, GPIO_NOPULL);
-        for (uint32_t p = PIN_SCK; p <= PIN_MOSI; p++) {
-            pin_st[p].use = USE_SPI;
-            pin_st[p].configured = 1;
-            pin_st[p].output = (p != PIN_MISO);
-        }
-        spi_ready = true;
-    }
-    pin_set((uint32_t)cs, true);                /* chip select idles high */
-    pin_config((uint32_t)cs, GPIO_MODE_OUTPUT_PP, GPIO_NOPULL);
-    pin_st[cs].use = USE_SPI;
-    pin_st[cs].configured = 1;
-    pin_st[cs].output = 1;
-    spi_cs_mask |= 1UL << (uint32_t)cs;
-    return true;
-}
-
-bool node_spi_transfer(enum node_pin cs, const uint8_t *tx, uint8_t *rx, size_t len)
-{
-    uint32_t half = SystemCoreClock / (2U * SPI_HZ);
-
-    if (!pin_valid((uint32_t)cs)) {
-        return false;
-    }
-    if ((spi_cs_mask & (1UL << (uint32_t)cs)) == 0U) {
-        node_log("node_spi_transfer: call node_spi_begin(%s) first", pin_tab[cs].name);
-        return false;
-    }
-    pin_set((uint32_t)cs, false);
-    delay_cycles(half);
-    for (size_t i = 0; i < len; i++) {
-        uint32_t out = (tx != NULL) ? tx[i] : 0U;
-        uint32_t in = 0;
-
-        for (int bit = 7; bit >= 0; bit--) {
-            pin_set(PIN_MOSI, ((out >> bit) & 1U) != 0U);
-            delay_cycles(half);                 /* data setup while SCK is low */
-            pin_set(PIN_SCK, true);
-            delay_cycles(half);
-            in = (in << 1) | ((PIN_PORT->IDR & pin_tab[PIN_MISO].bit) != 0U ? 1U : 0U);
-            pin_set(PIN_SCK, false);
-        }
-        if (rx != NULL) {
-            rx[i] = (uint8_t)in;
-        }
-    }
-    delay_cycles(half);
-    pin_set((uint32_t)cs, true);
-    return true;
-}
-
-/* ---- I2C2 on header J5 (only when the IMU driver, which owns the bus, is off) ---- */
-
-#if !CAN_NODE_IMU
-void HAL_I2C_MspInit(I2C_HandleTypeDef *h)
-{
-    if (h->Instance == I2C2) {
-        GPIO_InitTypeDef gpio = {0};
-
-        __HAL_RCC_I2C2_CLK_ENABLE();
-        IMU_I2C_GPIO_CLK_ENABLE();
-        gpio.Pin = IMU_I2C_SCL_PIN | IMU_I2C_SDA_PIN;
-        gpio.Mode = GPIO_MODE_AF_OD;
-        gpio.Pull = GPIO_NOPULL;                /* pull-ups are on the board */
-        gpio.Speed = GPIO_SPEED_FREQ_LOW;
-        gpio.Alternate = IMU_I2C_AF;
-        HAL_GPIO_Init(IMU_I2C_PORT, &gpio);
-    }
-}
-
-static I2C_HandleTypeDef hi2c;
-static bool i2c_ready;
-static bool i2c_nobegin_warned;
-static bool i2c_warned;
-static uint32_t i2c_warn_ms;
-
-/* At most one I2C complaint per second. */
-static bool i2c_may_warn(void)
-{
-    if (i2c_warned && (uint32_t)(node_millis() - i2c_warn_ms) < 1000U) {
-        return false;
-    }
-    i2c_warned = true;
-    i2c_warn_ms = node_millis();
-    return true;
-}
-
-static void delay_us(uint32_t us)
-{
-    delay_cycles(us * (SystemCoreClock / 1000000U));
-}
-
-/* A slave that lost count of the clocks can hold SDA low for ever: clock it out (up to 9 SCL pulses), then STOP. */
-static void i2c_bus_release(void)
-{
-    GPIO_InitTypeDef gpio = {0};
-
-    IMU_I2C_GPIO_CLK_ENABLE();
-    HAL_GPIO_WritePin(IMU_I2C_PORT, IMU_I2C_SCL_PIN | IMU_I2C_SDA_PIN, GPIO_PIN_SET);
-    gpio.Pin = IMU_I2C_SCL_PIN | IMU_I2C_SDA_PIN;
-    gpio.Mode = GPIO_MODE_OUTPUT_OD;
-    gpio.Pull = GPIO_NOPULL;
-    gpio.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(IMU_I2C_PORT, &gpio);
-    delay_us(5);
-    for (uint32_t i = 0; i < 9U && HAL_GPIO_ReadPin(IMU_I2C_PORT, IMU_I2C_SDA_PIN) == GPIO_PIN_RESET; i++) {
-        HAL_GPIO_WritePin(IMU_I2C_PORT, IMU_I2C_SCL_PIN, GPIO_PIN_RESET);
-        delay_us(5);
-        HAL_GPIO_WritePin(IMU_I2C_PORT, IMU_I2C_SCL_PIN, GPIO_PIN_SET);
-        delay_us(5);
-    }
-    HAL_GPIO_WritePin(IMU_I2C_PORT, IMU_I2C_SDA_PIN, GPIO_PIN_RESET);      /* STOP: SDA rises while SCL is high */
-    delay_us(5);
-    HAL_GPIO_WritePin(IMU_I2C_PORT, IMU_I2C_SCL_PIN, GPIO_PIN_SET);
-    delay_us(5);
-    HAL_GPIO_WritePin(IMU_I2C_PORT, IMU_I2C_SDA_PIN, GPIO_PIN_SET);
-    delay_us(5);
-}
-
-static bool i2c_start(void)
-{
-    RCC_PeriphCLKInitTypeDef pclk = {0};
-
-    if (i2c_ready) {
-        (void)HAL_I2C_DeInit(&hi2c);
-        i2c_ready = false;
-    }
-    i2c_bus_release();
-    pclk.PeriphClockSelection = RCC_PERIPHCLK_I2C2;
-    pclk.I2c2ClockSelection = RCC_I2C2CLKSOURCE_PCLK1;
-    if (HAL_RCCEx_PeriphCLKConfig(&pclk) != HAL_OK) {
-        return false;
-    }
-    hi2c.Instance = I2C2;
-    hi2c.Init.Timing = I2C_TIMING;
-    hi2c.Init.OwnAddress1 = 0;
-    hi2c.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
-    hi2c.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
-    hi2c.Init.OwnAddress2 = 0;
-    hi2c.Init.OwnAddress2Masks = I2C_OA2_NOMASK;
-    hi2c.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
-    hi2c.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
-    if (HAL_I2C_Init(&hi2c) != HAL_OK ||
-        HAL_I2CEx_ConfigAnalogFilter(&hi2c, I2C_ANALOGFILTER_ENABLE) != HAL_OK ||
-        HAL_I2CEx_ConfigDigitalFilter(&hi2c, 0) != HAL_OK) {
-        return false;
-    }
-    i2c_ready = true;
-    return true;
-}
-
-bool node_i2c_begin(void)
-{
-    if (!i2c_start()) {
-        node_log("I2C: could not start the bus");
-        return false;
-    }
-    return true;
-}
-
-static bool i2c_check(uint8_t addr, size_t len)
-{
-    if (!i2c_ready) {
-        if (!i2c_nobegin_warned) {
-            i2c_nobegin_warned = true;
-            node_log("I2C: call node_i2c_begin() first");
-        }
-        return false;
-    }
-    if (addr > 0x7FU || len > 0xFFFFU) {
-        if (i2c_may_warn()) {
-            node_log("I2C: the address is 7 bits (0..0x7F) and at most 65535 bytes at a time");
-        }
-        return false;
-    }
-    return true;
-}
-
-/* A NACK just means nobody is there; anything else leaves the bus in doubt, so reset it. */
-static bool i2c_done(HAL_StatusTypeDef rc, uint8_t addr)
-{
-    uint32_t err;
-
-    if (rc == HAL_OK) {
-        return true;
-    }
-    err = hi2c.ErrorCode;
-    if (rc == HAL_ERROR && (err & HAL_I2C_ERROR_AF) != 0U && (err & ~HAL_I2C_ERROR_AF) == 0U) {
-        if (i2c_may_warn()) {
-            node_log("I2C: no answer from address 0x%02x", (unsigned)addr);
-        }
-    } else {
-        if (i2c_may_warn()) {
-            node_log("I2C: bus error talking to 0x%02x, bus reset", (unsigned)addr);
-        }
-        (void)i2c_start();
-    }
-    return false;
-}
-
-bool node_i2c_write(uint8_t addr, const uint8_t *data, size_t len)
-{
-    if (!i2c_check(addr, len)) {
-        return false;
-    }
-    if (len == 0U) {                            /* address only: is anybody there? */
-        return i2c_done(HAL_I2C_IsDeviceReady(&hi2c, (uint16_t)(addr << 1), 1, I2C_TIMEOUT_MS), addr);
-    }
-    return i2c_done(HAL_I2C_Master_Transmit(&hi2c, (uint16_t)(addr << 1), (uint8_t *)(uintptr_t)data, (uint16_t)len,
-                                            I2C_TIMEOUT_MS), addr);
-}
-
-bool node_i2c_read(uint8_t addr, uint8_t *data, size_t len)
-{
-    if (!i2c_check(addr, len) || len == 0U) {
-        return false;
-    }
-    return i2c_done(HAL_I2C_Master_Receive(&hi2c, (uint16_t)(addr << 1), data, (uint16_t)len, I2C_TIMEOUT_MS), addr);
-}
-
-bool node_i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t value)
-{
-    uint8_t buf[2] = { reg, value };
-
-    return node_i2c_write(addr, buf, sizeof(buf));
-}
-
-bool node_i2c_read_regs(uint8_t addr, uint8_t first_reg, uint8_t *data, size_t len)
-{
-    if (!i2c_check(addr, len) || len == 0U) {
-        return false;
-    }
-    return i2c_done(HAL_I2C_Mem_Read(&hi2c, (uint16_t)(addr << 1), first_reg, I2C_MEMADD_SIZE_8BIT, data,
-                                     (uint16_t)len, I2C_TIMEOUT_MS), addr);
-}
-
-#else   /* IMU on: it owns I2C2 */
-
-static bool i2c_warned;
-
-bool node_i2c_begin(void)
-{
-    node_log("I2C needs the IMU driver off: set APP_USE_IMU OFF in app.cmake");
-    return false;
-}
-
-static bool i2c_refuse(void)
-{
-    if (!i2c_warned) {
-        i2c_warned = true;
-        node_log("I2C: call node_i2c_begin() first (it needs APP_USE_IMU OFF)");
-    }
-    return false;
-}
-
-bool node_i2c_write(uint8_t addr, const uint8_t *data, size_t len)
-{
-    (void)addr; (void)data; (void)len;
-    return i2c_refuse();
-}
-
-bool node_i2c_read(uint8_t addr, uint8_t *data, size_t len)
-{
-    (void)addr; (void)data; (void)len;
-    return i2c_refuse();
-}
-
-bool node_i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t value)
-{
-    (void)addr; (void)reg; (void)value;
-    return i2c_refuse();
-}
-
-bool node_i2c_read_regs(uint8_t addr, uint8_t first_reg, uint8_t *data, size_t len)
-{
-    (void)addr; (void)first_reg; (void)data; (void)len;
-    return i2c_refuse();
-}
-#endif

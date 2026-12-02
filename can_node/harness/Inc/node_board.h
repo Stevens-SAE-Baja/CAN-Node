@@ -1,12 +1,13 @@
 /*
- * Hooks between the base firmware (Core/Src) and the app harness on the board (harness/Src/node_board.c and
- * node_fault.c). Apps do not include this.
+ * Hooks between the base firmware (Core/Src) and the app harness on the board (harness/Src/node_board.c, node_pins.c,
+ * node_bus.c and node_fault.c). Apps do not include this.
  */
 #ifndef NODE_BOARD_H
 #define NODE_BOARD_H
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "node_api.h"
 
 /* ---- node_fault.c: crash bookkeeping ---- */
 
@@ -30,6 +31,22 @@ void node_fault_register(void);         /* tx_application_define(): ThreadX stac
 void node_app_create(void);             /* tx_application_define(): the app thread (after the base threads) */
 bool node_app_stuck(void);              /* the app has been inside user code for more than 2 s */
 bool node_led_owned(bool *on);          /* the app has taken the LED; *on = the state it wants */
+
+/* Time and thread helpers for node_pins.c and node_bus.c. */
+void node_delay_cycles(uint32_t n);     /* busy wait on the cycle counter (started by node_app_create) */
+uint32_t node_thread_slot(void);        /* 0 = the app thread (or any other), 1..NODE_TASKS_MAX = a task */
+
+/* ---- node_pins.c: header J4 pins, pulse counter, SPI ---- */
+
+/* What a pin is used for. A pin has one use at a time; SPI, the counter and the UART take pins with node_pin_claim(). */
+enum node_pin_use { PIN_FREE, PIN_GPIO, PIN_COUNTER, PIN_SPI, PIN_UART };
+void node_pins_create(void);            /* node_app_create(): the SPI mutex */
+/* true = the pin is now used for `use` (or was already). false = it is used otherwise; the log says by what. */
+bool node_pin_claim(enum node_pin pin, enum node_pin_use use);
+
+/* ---- node_bus.c: I2C and UART ---- */
+
+void node_bus_create(void);             /* node_app_create(): the I2C and UART mutexes */
 
 /* app_threadx.c: write the LED pin unless a fault pattern is blinking it (node_led() uses this). */
 void led_app_write(bool on);

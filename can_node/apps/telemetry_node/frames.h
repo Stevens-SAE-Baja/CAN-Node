@@ -7,7 +7,7 @@
 
 #include <stdint.h>
 #include "gps.h"
-#include "imu.h"
+#include "bno086.h"
 
 void frame_gps_pos(const struct gps_fix_snapshot *g, uint8_t d[8]);
 void frame_gps_vel(const struct gps_fix_snapshot *g, uint8_t d[8]);

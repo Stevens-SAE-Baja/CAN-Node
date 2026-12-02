@@ -45,7 +45,7 @@ static bool ads_read_volts(float *volts)
 
 void user_setup(void)
 {
-    node_i2c_begin();
+    node_i2c_begin(100000);
 }
 
 void user_loop(void)

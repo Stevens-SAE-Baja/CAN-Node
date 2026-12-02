@@ -2,7 +2,7 @@
 """
 node: write, simulate, build, flash and watch apps for the CAN node. Start with can_node/GUIDE.md.
 
-  ./node list                          the apps there are
+  ./node list                          the apps and the ready-made drivers there are
   ./node new <name>                    start your own app from the template
   ./node sim <app> [--seconds N]       run it on this PC with fake inputs (no board needed)
   ./node build <app>                   build the firmware for the board
@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parent
 CAN_NODE = ROOT / "can_node"
 APPS = CAN_NODE / "apps"
 HARNESS = CAN_NODE / "harness"
+DRIVERS = CAN_NODE / "drivers"
 BUILD = CAN_NODE / "build"
 CHECK_BUILD = CAN_NODE / "build-check"
 TOOLS = ROOT / "tools"
@@ -106,36 +107,46 @@ def resolve_app(name):
     die(f"unknown app '{name}'.{hint} ./node list shows the apps.")
 
 
+def available_drivers():
+    """The ready-made drivers: a folder in can_node/drivers with <name>.c in it."""
+    if not DRIVERS.is_dir():
+        return []
+    return sorted(d.name for d in DRIVERS.iterdir() if (d / f"{d.name}.c").is_file())
+
+
 def read_settings(app):
     """The simple set(APP_... value) lines of app.cmake, checked like the CMake build checks them."""
-    cfg = {"APP_NODE_ID": 0, "APP_USE_GPS": True, "APP_USE_IMU": True, "APP_LOOP_MS": 10}
+    cfg = {"APP_NODE_ID": 0, "APP_LOOP_MS": 10, "APP_DRIVERS": []}
     path = APPS / app / "app.cmake"
     if not path.is_file():
         return cfg
     for number, line in enumerate(path.read_text().splitlines(), 1):
-        m = re.fullmatch(r'set\(\s*(APP_\w+)\s+"?([^\s)"]*)"?\s*\)', line.split("#")[0].strip())
+        m = re.fullmatch(r'set\(\s*(APP_\w+)\s*([^)]*)\)', line.split("#")[0].strip())
         if not m:
             continue
-        key, value = m.groups()
+        key, value = m.group(1), m.group(2).replace('"', "").split()
         where = f"{path.relative_to(ROOT)} line {number}: {key}"
+        if key in ("APP_USE_GPS", "APP_USE_IMU"):
+            die(f"{where} is gone: GPS and IMU are drivers now. Use set(APP_DRIVERS gps bno086) "
+                f"(available: {', '.join(available_drivers())})")
         if key not in cfg:
             die(f"{path.relative_to(ROOT)} line {number}: unknown setting {key} (known: {', '.join(cfg)})")
-        if key in ("APP_NODE_ID", "APP_LOOP_MS"):
-            low, high = (0, 15) if key == "APP_NODE_ID" else (1, 1000)
-            if not re.fullmatch(r"[0-9]+", value) or not low <= int(value) <= high:
-                die(f"{where} must be a whole number {low}..{high} (got '{value}')")
-            cfg[key] = int(value)
-        else:
-            v = value.upper()
-            if v not in ("ON", "OFF", "TRUE", "FALSE", "YES", "NO", "1", "0"):
-                die(f"{where} must be ON or OFF (got '{value}')")
-            cfg[key] = v in ("ON", "TRUE", "YES", "1")
+        if key == "APP_DRIVERS":
+            unknown = [d for d in value if d not in available_drivers()]
+            if unknown:
+                die(f"{where}: unknown driver {', '.join(unknown)}. Available: {', '.join(available_drivers())}")
+            cfg[key] = value
+            continue
+        low, high = (0, 15) if key == "APP_NODE_ID" else (1, 1000)
+        if len(value) != 1 or not re.fullmatch(r"[0-9]+", value[0]) or not low <= int(value[0]) <= high:
+            die(f"{where} must be a whole number {low}..{high} (got '{' '.join(value)}')")
+        cfg[key] = int(value[0])
     return cfg
 
 
 def describe(cfg):
-    return (f"node {cfg['APP_NODE_ID']}, GPS {'on' if cfg['APP_USE_GPS'] else 'off'}, "
-            f"IMU {'on' if cfg['APP_USE_IMU'] else 'off'}, loop {cfg['APP_LOOP_MS']} ms")
+    drivers = f"drivers {' '.join(cfg['APP_DRIVERS'])}" if cfg["APP_DRIVERS"] else "no drivers"
+    return f"node {cfg['APP_NODE_ID']}, {drivers}, loop {cfg['APP_LOOP_MS']} ms"
 
 
 def cmd_list(_args):
@@ -144,7 +155,12 @@ def cmd_list(_args):
         text = (APPS / app / "app.c").read_text()
         m = re.match(r"/\*\n \* (\w+): (.*?)\.?$", text, re.M)
         what = m.group(2) if m else ("the template: copy it with ./node new <name>" if app == "starter" else "")
-        print(f"{app:24} {describe(cfg):42} {what[:60]}")
+        print(f"{app:28} {describe(cfg):44} {what[:60]}")
+    print("\ndrivers (list them in app.cmake: set(APP_DRIVERS ...)):")
+    for name in available_drivers():
+        text = (DRIVERS / name / f"{name}.h").read_text()
+        m = re.search(r"^ \* (.*?)\.?$", text, re.M)
+        print(f"  {name:22} {m.group(1)[:70] if m else ''}")
 
 
 def cmd_new(args):
@@ -171,14 +187,15 @@ def build_sim(app, cfg):
     out_dir.mkdir(parents=True, exist_ok=True)
     exe = out_dir / app.replace("/", "_")
     sources = sorted((APPS / app).glob("*.c"))
-    cmd = ["gcc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-fsanitize=address,undefined",
+    for d in cfg["APP_DRIVERS"]:        # the driver code and the model of its chip
+        sources += sorted((DRIVERS / d).glob("*.c"))
+    cmd = ["gcc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-fsanitize=address,undefined", "-pthread",
            "-Werror=implicit-function-declaration", "-Werror=return-type",
            "-Werror=incompatible-pointer-types", "-Werror=int-conversion",
-           f'-DAPP_NAME="{app}"', f"-DCAN_NODE_ID={cfg['APP_NODE_ID']}",
-           f"-DCAN_NODE_GPS={int(cfg['APP_USE_GPS'])}", f"-DCAN_NODE_IMU={int(cfg['APP_USE_IMU'])}",
-           "-DIMU_RATE_HZ=50", f"-DAPP_LOOP_MS={cfg['APP_LOOP_MS']}",
-           "-include", HARNESS / "sim" / "main.h", "-I", HARNESS / "Inc", "-I", ROOT / "common" / "Inc",
-           "-I", CAN_NODE / "Core" / "Inc", "-I", HARNESS / "sim", "-I", APPS / app,
+           f'-DAPP_NAME="{app}"', f"-DCAN_NODE_ID={cfg['APP_NODE_ID']}", f"-DAPP_LOOP_MS={cfg['APP_LOOP_MS']}",
+           f'-DAPP_DRIVERS_TEXT="{" ".join(cfg["APP_DRIVERS"]) or "none"}"',
+           "-I", HARNESS / "Inc", "-I", ROOT / "common" / "Inc", "-I", HARNESS / "sim", "-I", APPS / app,
+           *[c for d in cfg["APP_DRIVERS"] for c in ("-I", DRIVERS / d)],
            *sources, HARNESS / "sim" / "sim.c", HARNESS / "Src" / "node_common.c", "-lm", "-o", exe]
     r = run(cmd)
     if r.returncode != 0:
@@ -475,6 +492,66 @@ def cmd_log(args):
 
 # ---- check ----
 
+def sim_output(exe, seconds, env=None):
+    r = run([exe, "--seconds", str(seconds)], env={**os.environ, **(env or {})})
+    return r.returncode, r.stdout
+
+
+def check_sim_tasks(fail):
+    """The simulator's background tasks and node_lock: order, the one-task-at-a-time rule, the lock warning."""
+    exe = BUILD / "sim" / "test_tasks"
+    r = run(["gcc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-fsanitize=address,undefined", "-pthread",
+             "-DCAN_NODE_ID=0", "-DAPP_LOOP_MS=10", "-I", HARNESS / "Inc", "-I", ROOT / "common" / "Inc",
+             "-I", HARNESS / "sim", HARNESS / "sim" / "test_tasks.c", HARNESS / "sim" / "sim.c",
+             HARNESS / "Src" / "node_common.c", "-lm", "-o", exe])
+    if r.returncode != 0 or r.stdout.strip():
+        fail("test_tasks (build)", r.stdout)
+        return
+    code, out = sim_output(exe, 0.05)
+    lines = [m.group(1) for m in re.finditer(r"LOG  (.*)", out)]
+    want = ["tasks started: 1 1 0", "node_task_start: at most 2 tasks"]
+    ok = code == 0 and all(w in lines for w in want) and any("while holding node_lock()" in x for x in lines)
+    ok = ok and [x for x in lines if x.startswith("short job")] == ["short job starts", "short job ends"]
+    ok = ok and "loop at 10, shared 1" in lines and "loop at 20, shared 2" in lines
+    if not ok:
+        fail("test_tasks", out)
+    else:
+        print("ok    sim tasks and node_lock behave")
+
+
+def check_telemetry(fail):
+    """telemetry_node end to end: the GPS and IMU drivers run for real against the simulated chips, also when the
+    IMU misbehaves (SIM_BNO=absent | nack | dies)."""
+    if "telemetry_node" not in all_apps():
+        return
+    exe, _ = build_sim("telemetry_node", read_settings("telemetry_node"))
+
+    def imu_states(out):
+        return re.findall(r"IMU_STAT\s+(\w+)", out)
+
+    code, out = sim_output(exe, 6)
+    states = imu_states(out)
+    samples = len(re.findall(r"IMU_ACCEL", out))
+    fixes = len(re.findall(r"GPS_POS", out))
+    if code != 0 or not states or states[-1] != "running" or samples < 200 or fixes < 3:
+        fail("telemetry_node (sim, normal run)", out[-1500:])
+        return
+    if sim_output(exe, 6)[1] != out:
+        fail("telemetry_node (sim output differs between two runs)", "the simulator must be deterministic")
+        return
+    for mode, seconds, expect in (("absent", 3, "absent"), ("nack", 6, "running"), ("dies", 9, "running")):
+        code, out = sim_output(exe, seconds, {"SIM_BNO": mode})
+        states = imu_states(out)
+        good = code == 0 and len(states) >= 2 and states[-1] == expect
+        if mode == "absent":
+            good = good and set(states) == {"absent"} and "IMU_ACCEL" not in out
+        if not good:
+            fail(f"telemetry_node (sim, SIM_BNO={mode}: IMU should end up {expect}, saw {sorted(set(states))})",
+                 out[-1500:])
+            return
+    print("ok    telemetry_node: GPS and IMU drivers against the simulated chips, absent / nack / dies handled")
+
+
 def cmd_check(_args):
     need("gcc")
     need("cmake")
@@ -501,6 +578,7 @@ def cmd_check(_args):
         else:
             print(f"ok    {r.stdout.strip()}")
 
+    check_sim_tasks(fail)
     for app in all_apps():
         cfg = read_settings(app)
         exe, warnings = build_sim(app, cfg)
@@ -516,7 +594,9 @@ def cmd_check(_args):
             fail(f"{app} (board build)", out)
             continue
         flash, ram = sizes(CHECK_BUILD)
-        print(f"ok    {app:26} sim ok, board build ok: {size_text(flash, ram)}")
+        print(f"ok    {app:28} sim ok, board build ok: {size_text(flash, ram)}")
+
+    check_telemetry(fail)
 
     if failed:
         print(f"\ncheck FAILED: {len(failed)} problem(s)")

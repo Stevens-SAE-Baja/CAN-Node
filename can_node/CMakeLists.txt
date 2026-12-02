@@ -27,29 +27,20 @@ get_filename_component(APP_NAME "${APP_DIR}" NAME)
 
 # app.cmake settings are normal variables, set again on every configure, so an old value can never stay behind.
 set(APP_NODE_ID 0)
-set(APP_USE_GPS ON)
-set(APP_USE_IMU ON)
 set(APP_LOOP_MS 10)
+set(APP_DRIVERS "")
 include(${APP_DIR}/app.cmake)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${APP_DIR}/app.cmake)
+if(DEFINED APP_USE_GPS OR DEFINED APP_USE_IMU)
+    message(FATAL_ERROR "${APP_DIR}/app.cmake: APP_USE_GPS and APP_USE_IMU do not exist any more. "
+                        "The GPS and the IMU are drivers now: set(APP_DRIVERS gps bno086)")
+endif()
 
-# -D options on the command line override app.cmake (empty = use app.cmake).
+# A -D option on the command line overrides app.cmake (empty = use app.cmake).
 set(NODE_ID "" CACHE STRING "CAN node id 0..15 (empty: APP_NODE_ID from app.cmake)")
-set(NODE_GPS "" CACHE STRING "GPS driver ON/OFF (empty: APP_USE_GPS from app.cmake)")
-set(NODE_IMU "" CACHE STRING "IMU driver ON/OFF (empty: APP_USE_IMU from app.cmake)")
-set(IMU_RATE_HZ "50" CACHE STRING "IMU report rate in Hz (1..100)")
-
 set(CFG_NODE_ID ${APP_NODE_ID})
-set(CFG_GPS ${APP_USE_GPS})
-set(CFG_IMU ${APP_USE_IMU})
 if(NOT NODE_ID STREQUAL "")
     set(CFG_NODE_ID ${NODE_ID})
-endif()
-if(NOT NODE_GPS STREQUAL "")
-    set(CFG_GPS ${NODE_GPS})
-endif()
-if(NOT NODE_IMU STREQUAL "")
-    set(CFG_IMU ${NODE_IMU})
 endif()
 
 if(NOT CFG_NODE_ID MATCHES "^[0-9]+$" OR CFG_NODE_ID LESS 0 OR CFG_NODE_ID GREATER 15)
@@ -58,33 +49,27 @@ endif()
 if(NOT APP_LOOP_MS MATCHES "^[0-9]+$" OR APP_LOOP_MS LESS 1 OR APP_LOOP_MS GREATER 1000)
     message(FATAL_ERROR "APP_LOOP_MS must be 1..1000 (got '${APP_LOOP_MS}')")
 endif()
-if(NOT IMU_RATE_HZ MATCHES "^[0-9]+$" OR IMU_RATE_HZ LESS 1 OR IMU_RATE_HZ GREATER 100)
-    message(FATAL_ERROR "IMU_RATE_HZ must be 1..100 (got '${IMU_RATE_HZ}')")
-endif()
-foreach(opt CFG_GPS CFG_IMU)
-    string(TOUPPER "${${opt}}" val)
-    if(val MATCHES "^(ON|TRUE|YES|1)$")
-        set(${opt}_VALUE 1)
-    elseif(val MATCHES "^(OFF|FALSE|NO|0)$")
-        set(${opt}_VALUE 0)
-    else()
-        message(FATAL_ERROR "APP_USE_GPS / APP_USE_IMU / NODE_GPS / NODE_IMU must be ON or OFF (got '${${opt}}')")
-    endif()
-endforeach()
 
-# Sources: every .c file of the app (sim_inputs.c is for the PC simulator only), the harness, the drivers.
+# Sources: every .c file of the app (sim_inputs.c is for the PC simulator only) and of each driver in APP_DRIVERS
+# (drivers/<name>/*.c; sim_device.c is the simulated device, for the PC simulator only), plus the harness.
 file(GLOB APP_SOURCES CONFIGURE_DEPENDS ${APP_DIR}/*.c)
 list(FILTER APP_SOURCES EXCLUDE REGEX "/sim_inputs\\.c$")
-set(NODE_GPS_SOURCES)
-if(CFG_GPS_VALUE)
-    set(NODE_GPS_SOURCES Core/Src/gps.c)
-endif()
-set(NODE_IMU_SOURCES)
-if(CFG_IMU_VALUE)
-    set(NODE_IMU_SOURCES Core/Src/imu.c)
-endif()
-message(STATUS "App ${APP_NAME}: node id ${CFG_NODE_ID}, GPS ${CFG_GPS_VALUE}, IMU ${CFG_IMU_VALUE}, "
-               "loop ${APP_LOOP_MS} ms")
+list(REMOVE_DUPLICATES APP_DRIVERS)
+set(DRIVER_SOURCES)
+set(DRIVER_INCLUDE_DIRS)
+foreach(drv IN LISTS APP_DRIVERS)
+    if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/drivers/${drv})
+        file(GLOB DRIVER_LIST RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}/drivers ${CMAKE_CURRENT_SOURCE_DIR}/drivers/*)
+        list(JOIN DRIVER_LIST " " DRIVER_LIST_TEXT)
+        message(FATAL_ERROR "APP_DRIVERS: there is no driver '${drv}' in ${CMAKE_CURRENT_SOURCE_DIR}/drivers\n"
+                            "Available drivers: ${DRIVER_LIST_TEXT}")
+    endif()
+    file(GLOB DRV_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/drivers/${drv}/*.c)
+    list(FILTER DRV_SOURCES EXCLUDE REGEX "/sim_device\\.c$")
+    list(APPEND DRIVER_SOURCES ${DRV_SOURCES})
+    list(APPEND DRIVER_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/drivers/${drv})
+endforeach()
+message(STATUS "App ${APP_NAME}: node id ${CFG_NODE_ID}, loop ${APP_LOOP_MS} ms, drivers: ${APP_DRIVERS}")
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/stm32h5_threadx.cmake)
 
@@ -105,15 +90,16 @@ stm32h5_threadx_firmware(can_node
         Core/Src/wdg.c
         harness/Src/node_common.c
         harness/Src/node_board.c
+        harness/Src/node_pins.c
+        harness/Src/node_bus.c
         harness/Src/node_fault.c
-        ${NODE_GPS_SOURCES}
-        ${NODE_IMU_SOURCES}
+        ${DRIVER_SOURCES}
         ${APP_SOURCES}
 )
 target_include_directories(can_node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../common/Inc
-    ${CMAKE_CURRENT_SOURCE_DIR}/harness/Inc ${APP_DIR})
-target_compile_definitions(can_node PRIVATE CAN_NODE_ID=${CFG_NODE_ID} CAN_NODE_GPS=${CFG_GPS_VALUE}
-    CAN_NODE_IMU=${CFG_IMU_VALUE} IMU_RATE_HZ=${IMU_RATE_HZ} APP_LOOP_MS=${APP_LOOP_MS} APP_NAME="${APP_NAME}")
-# Only the app's own code gets these: a student's slip should stop the build, not become a warning in a log.
-set_source_files_properties(${APP_SOURCES} PROPERTIES COMPILE_OPTIONS
+    ${CMAKE_CURRENT_SOURCE_DIR}/harness/Inc ${APP_DIR} ${DRIVER_INCLUDE_DIRS})
+target_compile_definitions(can_node PRIVATE CAN_NODE_ID=${CFG_NODE_ID} APP_LOOP_MS=${APP_LOOP_MS}
+    APP_NAME="${APP_NAME}")
+# Only app and driver code gets these: a student's slip should stop the build, not become a warning in a log.
+set_source_files_properties(${APP_SOURCES} ${DRIVER_SOURCES} PROPERTIES COMPILE_OPTIONS
     "-Werror=implicit-function-declaration;-Werror=return-type;-Werror=incompatible-pointer-types;-Werror=int-conversion;-Wno-double-promotion")

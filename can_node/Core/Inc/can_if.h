@@ -10,7 +10,7 @@
  * Node id (CAN_NODE_ID, CMake -DNODE_ID=0..15, default 0): low nibble of every data ID. All nodes are symmetric.
  * A full TX FIFO drops the frame (data_tx_fail).
  *
- * The status LED is owned by the led thread (app_threadx.c), which reads g_can_node.init_result and the GPS fix.
+ * The status LED is owned by the led thread (app_threadx.c), which reads g_can_node.init_result.
  */
 #ifndef CAN_IF_H
 #define CAN_IF_H

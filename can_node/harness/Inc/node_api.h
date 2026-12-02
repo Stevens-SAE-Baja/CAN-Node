@@ -7,8 +7,10 @@
  *     void user_loop(void);                              again and again, every APP_LOOP_MS (app.cmake, default 10 ms)
  *     void user_on_can(const struct node_can_msg *msg);  optional: a message you asked for arrived
  *
- * All three run in one thread, one at a time, so your own variables need no locking. The base firmware (heartbeat,
- * GPS, IMU, firmware update, watchdog) runs at a higher priority: slow or stuck app code cannot stop it.
+ * All three run in one thread, one at a time, so your own variables need no locking. The base firmware (CAN, heartbeat,
+ * firmware update, watchdog) runs at a higher priority: slow or stuck app code cannot stop it.
+ * The firmware knows no sensors. It gives you buses and pins; sensor drivers are ordinary code that uses the calls
+ * below. Ready-made ones are in can_node/drivers (list them in app.cmake: APP_DRIVERS), or write your own in your app.
  * Functions that can fail return bool: true = it worked. On false the reason is in the log.
  */
 #ifndef NODE_API_H
@@ -44,7 +46,7 @@ void node_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* ---- Status LED (D2) ---- */
 
 void node_led(bool on);                 /* take over the LED and switch it */
-void node_led_auto(void);               /* give it back to the base firmware (GPS fix pattern) */
+void node_led_auto(void);               /* give it back to the base firmware ("running" pattern) */
 
 /* ---- CAN: send to the bus ---- */
 
@@ -78,16 +80,17 @@ uint32_t node_id(void);                 /* this node's id (APP_NODE_ID in app.cm
 /* ---- Pins on header J4 (3.3 V logic, never connect 5 V or 12 V to them) ---- */
 
 /*
- * The GPS and IMU drivers use some of these pins. PIN_SCK and PIN_CS2 are always free. Switch a driver off in
- * app.cmake to get its pins. There is no analog input on the headers: use an I2C or SPI ADC.
+ * Every pin is free until something claims it: node_pin_mode(), a counter, SPI (SCK, MISO, MOSI + chip select) or the
+ * UART (CS0, CS1). Claiming a pin that is in use for something else fails and says so in the log.
+ * There is no analog input on the headers: use an I2C or SPI ADC.
  */
 enum node_pin {
-    PIN_SCK,                            /* J4 pin 4, PB3: always free */
-    PIN_MISO,                           /* J4 pin 5, PB4: free if APP_USE_IMU is OFF */
-    PIN_MOSI,                           /* J4 pin 6, PB5: free if APP_USE_IMU is OFF */
-    PIN_CS0,                            /* J4 pin 7, PB6: free if APP_USE_GPS is OFF */
-    PIN_CS1,                            /* J4 pin 8, PB7: free if APP_USE_GPS is OFF */
-    PIN_CS2,                            /* J4 pin 9, PB8: always free */
+    PIN_SCK,                            /* J4 pin 4, PB3 */
+    PIN_MISO,                           /* J4 pin 5, PB4 */
+    PIN_MOSI,                           /* J4 pin 6, PB5 */
+    PIN_CS0,                            /* J4 pin 7, PB6, UART TX */
+    PIN_CS1,                            /* J4 pin 8, PB7, UART RX */
+    PIN_CS2,                            /* J4 pin 9, PB8 */
     NODE_PIN_COUNT
 };
 
@@ -96,6 +99,8 @@ enum node_pin_mode { NODE_INPUT, NODE_INPUT_PULLUP, NODE_INPUT_PULLDOWN, NODE_OU
 bool node_pin_mode(enum node_pin pin, enum node_pin_mode mode);
 void node_pin_write(enum node_pin pin, bool high);
 bool node_pin_read(enum node_pin pin);
+/* Sleep until the pin has this level. false = it did not within timeout_ms. Checks once per ms. */
+bool node_pin_wait(enum node_pin pin, bool high, uint32_t timeout_ms);
 
 /* ---- Pulse counter: wheel speed, engine rpm, flow meters ---- */
 
@@ -107,38 +112,50 @@ bool     node_counter_begin(enum node_pin pin, uint32_t min_gap_us);
 uint32_t node_counter_read(enum node_pin pin);      /* pulses since node_counter_begin() */
 float    node_counter_hz(enum node_pin pin);        /* pulses per second now; 0 after 2 s without a pulse */
 
-/* ---- I2C on header J5 (needs APP_USE_IMU OFF, the IMU driver owns the bus). addr is the 7-bit address ---- */
+/* ---- I2C on header J5 (pull-ups are on the board). addr is the 7-bit address ---- */
 
-bool node_i2c_begin(void);                                                              /* 100 kHz */
+/*
+ * hz is 100000 or 400000 (all devices on the bus share it). Calling it again resets the bus: stuck clock or data lines
+ * are released first. Each transfer may take up to 150 ms if the device holds the clock. After a bus error the
+ * firmware resets the bus by itself; the failed transfer returns false and is not repeated.
+ */
+bool node_i2c_begin(uint32_t hz);
 bool node_i2c_write(uint8_t addr, const uint8_t *data, size_t len);
 bool node_i2c_read(uint8_t addr, uint8_t *data, size_t len);
 bool node_i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t value);
 bool node_i2c_read_regs(uint8_t addr, uint8_t first_reg, uint8_t *data, size_t len);
 
-/* ---- SPI on header J4: SCK, MISO, MOSI (needs APP_USE_IMU OFF). Mode 0, MSB first, below 500 kHz ---- */
+/* Why the last I2C call failed. Ask right after the call. */
+enum node_i2c_error { NODE_I2C_OK, NODE_I2C_NO_ANSWER, NODE_I2C_BUS_ERROR };
+enum node_i2c_error node_i2c_last_error(void);
+/* Some devices refuse to answer while busy. A driver that expects this can switch the "no answer" log lines off. */
+void node_i2c_log_errors(bool on);
 
-bool node_spi_begin(enum node_pin cs);              /* once per chip; cs is its chip-select pin */
+/* ---- SPI on header J4: SCK, MISO, MOSI and one chip-select pin per device. MSB first ---- */
+
+/* Once per device. hz: 10000..1000000 (the clock never runs faster than this). mode: 0..3 (CPOL << 1 | CPHA). */
+bool node_spi_begin(enum node_pin cs, uint32_t hz, uint32_t mode);
 /* Send len bytes from tx while reading len bytes into rx. tx may be NULL (sends 0), rx may be NULL (ignored). */
 bool node_spi_transfer(enum node_pin cs, const uint8_t *tx, uint8_t *rx, size_t len);
 
-/* ---- Data from the base drivers ---- */
+/* ---- UART (serial) on header J4: PIN_CS0 = TX (to the device's RX), PIN_CS1 = RX. 8N1 ---- */
 
-struct node_gps {
-    double   lat_deg;                   /* north positive */
-    double   lon_deg;                   /* east positive */
-    float    altitude_m;
-    float    speed_mps;
-    float    course_deg;                /* 0 = north, 90 = east */
-    uint32_t satellites;
-};
+bool   node_uart_begin(uint32_t baud);                  /* 1200..921600 */
+bool   node_uart_write(const void *data, size_t len);   /* returns when everything is sent */
+size_t node_uart_read(void *data, size_t max);          /* what has arrived (0..max bytes), never waits */
+uint32_t node_uart_errors(void);                        /* bytes lost or damaged so far; 512 are buffered for you */
 
-struct node_imu {
-    float accel[3];                     /* x, y, z in m/s^2, gravity included */
-    float linear_accel[3];              /* x, y, z in m/s^2, gravity removed */
-    float gyro[3];                      /* x, y, z in degrees per second */
-};
+/* ---- Background tasks, for code that has to wait a lot (a slow sensor). Most apps need none ---- */
 
-bool node_gps_read(struct node_gps *out);           /* false = no fix right now (or APP_USE_GPS is OFF) */
-bool node_imu_read(struct node_imu *out);           /* false = IMU not running (or APP_USE_IMU is OFF) */
+/*
+ * entry() runs next to user_loop(), which always goes first. It may loop forever but has to call node_sleep_ms() or
+ * node_pin_wait() regularly. At most NODE_TASKS_MAX tasks with a 2 KB stack each. Call it from user_setup().
+ * Variables that a task shares with user_loop() can change halfway through your reading them: copy them between
+ * node_lock() and node_unlock(), in both places. Keep that short, never sleep in between.
+ */
+#define NODE_TASKS_MAX         2U
+bool node_task_start(const char *name, void (*entry)(void));
+void node_lock(void);
+void node_unlock(void);
 
 #endif /* NODE_API_H */

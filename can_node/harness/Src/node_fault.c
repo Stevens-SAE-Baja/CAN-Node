@@ -2,7 +2,7 @@
  * Crash handling for the app harness. A fault (or a ThreadX stack overflow) writes what it knows into a .noinit
  * struct, which survives the reset, and resets the chip. At the next boot the struct (plus the IWDG reset flag) tells
  * whether the last run crashed. After NODE_CRASH_SAFE crashes in a row the app is not started any more ("safe mode"):
- * the base firmware (CAN, GPS, IMU, firmware update) keeps working, so the node can still be reflashed over CAN.
+ * the base firmware (CAN, firmware update) keeps working, so the node can still be reflashed over CAN.
  */
 #include <string.h>
 #include "node_board.h"
@@ -48,6 +48,19 @@ static struct {
     uint32_t kind, pc, lr, cfsr;
     char     thread[12];
 } last;
+
+/* The app thread and the app's tasks have the app's stack rules; the base threads are ours. */
+static bool is_app_thread(const char *name)
+{
+    static const char *const base[] = { "led", "can", "ota", "wdg" };
+
+    for (uint32_t i = 0; i < sizeof(base) / sizeof(base[0]); i++) {
+        if (strcmp(name, base[i]) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
 
 static bool safe_mode;
 static uint32_t safe_count;
@@ -215,7 +228,7 @@ void node_fault_log_last(void)
         node_log("last reset: watchdog");
     } else if (last.kind == K_STACK) {
         node_log("last reset: %s in thread \"%s\"%s", kind_name[last.kind], last.thread,
-                 (strcmp(last.thread, "app") == 0) ? ": make big local arrays static" : "");
+                 is_app_thread(last.thread) ? ": make big local arrays static" : "");
     } else if (last.kind != K_NONE) {
         node_log("last reset: %s in thread \"%s\" pc=0x%08x lr=0x%08x cfsr=0x%08x", kind_name[last.kind],
                  last.thread, (unsigned)last.pc, (unsigned)last.lr, (unsigned)last.cfsr);

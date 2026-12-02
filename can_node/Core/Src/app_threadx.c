@@ -1,18 +1,13 @@
 /*
  * ThreadX application: the led thread owns the status LED and polls every 50 ms, computing on/off from the tick:
  *   CAN init failed: 5 Hz fast blink; safe mode or app stuck: 3 short blinks, then a pause (2 s period);
- *   app owns the LED (node_led): the pin is not touched; otherwise the base pattern: with GPS 1 Hz while there is no
- *   fix and mostly on (900 ms on / 100 ms off) with a fix, without GPS (or with GPS off) 900 / 100 "running".
+ *   app owns the LED (node_led): the pin is not touched; otherwise the base pattern "running" (900 ms on / 100 ms off).
  * can_if_create() adds the CAN thread (heartbeat, frame TX); ota_port_create() the ota thread (CAN firmware
- * update, higher priority) and wdg_create() the lowest priority watchdog / health thread (wdg.c); gps_create() adds
- * the gps thread (USART1 NMEA receiver, lowest priority) when built with CAN_NODE_GPS; imu_create() adds the imu
- * thread (BNO086 on I2C2, same priority) when built with CAN_NODE_IMU. node_app_create() adds the app thread last (harness/Src/node_board.c, priority below all
- * of them).
+ * update, higher priority) and wdg_create() the lowest priority watchdog / health thread (wdg.c).
+ * node_app_create() adds the app thread last (harness/Src/node_board.c, priority below all of them).
  */
 #include "main.h"
 #include "can_if.h"
-#include "gps.h"
-#include "imu.h"
 #include "ota_port.h"
 #include "wdg.h"
 #include "node_api.h"
@@ -82,14 +77,7 @@ static void led_thread_entry(ULONG arg)
                 led_set(app_on);                                /* give back what the app wanted */
             }
         } else {
-#if CAN_NODE_GPS
-            struct gps_fix_snapshot snap;
-
-            gps_get_snapshot(&snap);
-            on = snap.fix_valid ? (ms % 1000U) < 900U : (ms % 1000U) < 500U;
-#else
             on = (ms % 1000U) < 900U;
-#endif
             led_set(on);
         }
         was_fault = fault;
@@ -111,12 +99,6 @@ void tx_application_define(void *first_unused_memory)
     can_if_create();
     ota_port_create();
     wdg_create();
-#if CAN_NODE_GPS
-    gps_create();
-#endif
-#if CAN_NODE_IMU
-    imu_create();
-#endif
     node_fault_register();
     node_app_create();
 

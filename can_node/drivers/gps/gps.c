@@ -1,150 +1,43 @@
 /*
- * GPS receiver on USART1 (see gps.h). 9600 8N1, PCLK2 kernel clock, FIFO mode off. PB6 = TX, PB7 = RX (AF7).
- *
- * ISR -> thread: USART1_IRQHandler drains RDR into a single-producer / single-consumer byte ring (ISR writes
- * head, thread writes tail) and counts line errors. The ISR never calls ThreadX services. The thread is the only
- * TX context, assembles and decodes NMEA, and publishes the result into g_gps in a TX_DISABLE section.
+ * GPS receiver on the node UART (see gps.h). Plain app code: node_api.h and the standard library only.
+ * 9600 8N1. Everything runs in the app thread inside gps_poll(), so nothing needs locking. Only the two short PMTK
+ * configuration messages wait for the UART (about 70 ms in all, once).
  */
 #include "gps.h"
-#include "tx_api.h"
 
-#define GPS_THREAD_STACK_SIZE   2048U
-#define GPS_THREAD_PRIORITY     11U
-
-#define GPS_IRQ_PRIORITY        6U
 #define GPS_BAUD                9600U
-#define RX_RING_SIZE            512U    /* power of two */
 #define LINE_MAX_LEN            96U
 #define MAX_FIELDS              24U
 #define BOOT_DELAY_MS           1000U
-#define POLL_MS                 10U
 #define SILENT_MS               5000U
 #define CFG_RESEND_MS           30000U
-#define TX_TIMEOUT_MS           100U
+#define READ_CHUNK              64U
 
-#define MS_TO_TICKS(ms)  ((ULONG)(((ms) * TX_TIMER_TICKS_PER_SECOND) / 1000UL))
+struct gps_status g_gps;
 
-volatile struct gps_status g_gps = { .magic = GPS_STATUS_MAGIC };
+static bool begun;
+static bool cfg_sent;                       /* the first configuration after the boot delay */
+static uint32_t begin_ms;
+static uint32_t last_cfg_ms;
+static char line[LINE_MAX_LEN];
+static uint32_t line_len;
+static bool in_line;
 
-static UART_HandleTypeDef huart;
-
-static volatile uint32_t last_fix_ms;       /* uptime ms of the last RMC with a valid fix (written in TX_DISABLE) */
-static volatile uint32_t have_fix_ever;
-
-static uint8_t rx_ring[RX_RING_SIZE];
-static volatile uint16_t ring_head;         /* written by the ISR */
-static volatile uint16_t ring_tail;         /* written by the thread */
-
-static TX_THREAD gps_thread;
-static ULONG gps_thread_stack[GPS_THREAD_STACK_SIZE / sizeof(ULONG)];
-
-void HAL_UART_MspInit(UART_HandleTypeDef *h)
+bool gps_begin(void)
 {
-    if (h->Instance == USART1) {
-        GPIO_InitTypeDef gpio = {0};
-
-        __HAL_RCC_USART1_CLK_ENABLE();
-        GPS_UART_GPIO_CLK_ENABLE();
-
-        gpio.Pin = GPS_UART_TX_PIN;
-        gpio.Mode = GPIO_MODE_AF_PP;
-        gpio.Pull = GPIO_NOPULL;
-        gpio.Speed = GPIO_SPEED_FREQ_LOW;
-        gpio.Alternate = GPS_UART_AF;
-        HAL_GPIO_Init(GPS_UART_PORT, &gpio);
-
-        gpio.Pin = GPS_UART_RX_PIN;         /* line idles high; keeps it defined if the GPS is unplugged */
-        gpio.Pull = GPIO_PULLUP;
-        HAL_GPIO_Init(GPS_UART_PORT, &gpio);
+    if (!node_uart_begin(GPS_BAUD)) {
+        return false;
     }
-}
-
-static uint32_t uptime_ms(void)
-{
-    ULONG t = tx_time_get();
-
-    return (uint32_t)(t / TX_TIMER_TICKS_PER_SECOND) * 1000U +
-           (uint32_t)(t % TX_TIMER_TICKS_PER_SECOND) * 1000U / TX_TIMER_TICKS_PER_SECOND;
-}
-
-/* ---- RX interrupt ---- */
-
-void USART1_IRQHandler(void)
-{
-    uint32_t isr = USART1->ISR;
-    uint32_t err = isr & (USART_ISR_ORE | USART_ISR_FE | USART_ISR_NE | USART_ISR_PE);
-
-    if (err != 0U) {
-        uint32_t icr = 0;
-
-        if ((err & USART_ISR_ORE) != 0U) {
-            icr |= USART_ICR_ORECF;
-            g_gps.ore_errors++;
-        }
-        if ((err & USART_ISR_FE) != 0U) {
-            icr |= USART_ICR_FECF;
-            g_gps.fe_errors++;
-        }
-        if ((err & USART_ISR_NE) != 0U) {
-            icr |= USART_ICR_NECF;
-            g_gps.ne_errors++;
-        }
-        if ((err & USART_ISR_PE) != 0U) {
-            icr |= USART_ICR_PECF;
-        }
-        USART1->ICR = icr;
-    }
-
-    while ((USART1->ISR & USART_ISR_RXNE_RXFNE) != 0U) {
-        uint8_t b = (uint8_t)USART1->RDR;       /* reading RDR clears RXNE */
-        uint16_t head = ring_head;
-        uint16_t next = (uint16_t)((head + 1U) & (RX_RING_SIZE - 1U));
-
-        g_gps.rx_bytes++;
-        if (next == ring_tail) {
-            g_gps.ring_drops++;
-            continue;
-        }
-        rx_ring[head] = b;
-        __DMB();
-        ring_head = next;
-    }
+    begun = true;
+    cfg_sent = false;
+    begin_ms = node_millis();
+    in_line = false;
+    return true;
 }
 
 /* ---- configuration ---- */
 
-static uint32_t gps_init(void)
-{
-    RCC_PeriphCLKInitTypeDef pclk = {0};
-
-    pclk.PeriphClockSelection = RCC_PERIPHCLK_USART1;
-    pclk.Usart1ClockSelection = RCC_USART1CLKSOURCE_PCLK2;
-    if (HAL_RCCEx_PeriphCLKConfig(&pclk) != HAL_OK) {
-        return GPS_INIT_ERR_CLOCK;
-    }
-
-    huart.Instance = USART1;
-    huart.Init.BaudRate = GPS_BAUD;
-    huart.Init.WordLength = UART_WORDLENGTH_8B;
-    huart.Init.StopBits = UART_STOPBITS_1;
-    huart.Init.Parity = UART_PARITY_NONE;
-    huart.Init.Mode = UART_MODE_TX_RX;
-    huart.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-    huart.Init.OverSampling = UART_OVERSAMPLING_16;
-    huart.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
-    huart.Init.ClockPrescaler = UART_PRESCALER_DIV1;
-    if (HAL_UART_Init(&huart) != HAL_OK || HAL_UARTEx_DisableFifoMode(&huart) != HAL_OK) {
-        return GPS_INIT_ERR_HAL;
-    }
-
-    HAL_NVIC_SetPriority(USART1_IRQn, GPS_IRQ_PRIORITY, 0);
-    HAL_NVIC_EnableIRQ(USART1_IRQn);
-    SET_BIT(USART1->CR3, USART_CR3_EIE);
-    SET_BIT(USART1->CR1, USART_CR1_RXNEIE_RXFNEIE);
-    return GPS_INIT_OK;
-}
-
-/* Send "$<body>*XX\r\n" (thread context only). */
+/* Send "$<body>*XX\r\n". */
 static void send_pmtk(const char *body)
 {
     static const char hex[] = "0123456789ABCDEF";
@@ -162,7 +55,7 @@ static void send_pmtk(const char *body)
     buf[n++] = (uint8_t)hex[cs & 0xFU];
     buf[n++] = '\r';
     buf[n++] = '\n';
-    (void)HAL_UART_Transmit(&huart, buf, (uint16_t)n, TX_TIMEOUT_MS);
+    (void)node_uart_write(buf, n);
 }
 
 static void send_config(void)
@@ -170,6 +63,7 @@ static void send_config(void)
     /* GLL 0, RMC 1, VTG 0, GGA 1, GSA 0, GSV 0, rest 0 */
     send_pmtk("PMTK314,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0");
     send_pmtk("PMTK220,1000");
+    g_gps.config_sent++;
 }
 
 /* ---- NMEA parsing (integer only) ---- */
@@ -278,7 +172,6 @@ static void handle_rmc(char *const *f, uint32_t nf, uint32_t now)
 {
     int32_t t = 0, lat = 0, lon = 0, spd = 0, crs = 0, date = 0;
     int have_t, have_pos, have_spd, have_crs, have_date, active;
-    TX_INTERRUPT_SAVE_AREA
 
     if (nf < 10U) {
         return;
@@ -290,7 +183,6 @@ static void handle_rmc(char *const *f, uint32_t nf, uint32_t now)
     have_crs = parse_fixed(f[8], 2, &crs);
     have_date = parse_fixed(f[9], 0, &date);
 
-    TX_DISABLE
     g_gps.rmc_count++;
     g_gps.last_rx_ms = now;
     g_gps.fix_valid = active ? 1U : 0U;
@@ -313,17 +205,13 @@ static void handle_rmc(char *const *f, uint32_t nf, uint32_t now)
             g_gps.course_x100 = (uint32_t)crs;
         }
         g_gps.fix_updates++;
-        last_fix_ms = now;
-        have_fix_ever = 1U;
+        g_gps.last_fix_ms = now;
+        g_gps.have_fix_ever = 1U;
     }
-    TX_RESTORE
 }
 
 void gps_get_snapshot(struct gps_fix_snapshot *s)
 {
-    TX_INTERRUPT_SAVE_AREA
-
-    TX_DISABLE
     s->fix_valid = g_gps.fix_valid;
     s->fix_quality = g_gps.fix_quality;
     s->satellites = g_gps.satellites;
@@ -338,16 +226,31 @@ void gps_get_snapshot(struct gps_fix_snapshot *s)
     s->date_ddmmyy = g_gps.date_ddmmyy;
     s->fix_updates = g_gps.fix_updates;
     s->rmc_count = g_gps.rmc_count;
-    s->last_fix_ms = last_fix_ms;
-    s->have_fix_ever = have_fix_ever;
-    TX_RESTORE
+    s->last_fix_ms = g_gps.last_fix_ms;
+    s->have_fix_ever = g_gps.have_fix_ever;
+}
+
+bool gps_read(struct gps_data *out)
+{
+    struct gps_fix_snapshot s;
+
+    gps_get_snapshot(&s);
+    if (!s.fix_valid || !s.have_fix_ever || (uint32_t)(node_millis() - s.last_fix_ms) >= 3000U) {
+        return false;
+    }
+    out->lat_deg = (double)s.lat_e7 / 1e7;
+    out->lon_deg = (double)s.lon_e7 / 1e7;
+    out->altitude_m = (float)s.alt_cm / 100.0f;
+    out->speed_mps = (float)s.speed_mmps / 1000.0f;
+    out->course_deg = (float)s.course_x100 / 100.0f;
+    out->satellites = s.satellites;
+    return true;
 }
 
 static void handle_gga(char *const *f, uint32_t nf, uint32_t now)
 {
     int32_t t = 0, lat = 0, lon = 0, q = 0, sats = 0, hdop = 0, alt = 0;
     int have_t, have_pos, have_q, have_sats, have_hdop, have_alt;
-    TX_INTERRUPT_SAVE_AREA
 
     if (nf < 10U) {
         return;
@@ -359,7 +262,6 @@ static void handle_gga(char *const *f, uint32_t nf, uint32_t now)
     have_hdop = parse_fixed(f[8], 2, &hdop);
     have_alt = parse_fixed(f[9], 2, &alt);
 
-    TX_DISABLE
     g_gps.gga_count++;
     g_gps.last_rx_ms = now;
     g_gps.fix_quality = have_q ? (uint32_t)q : 0U;
@@ -380,7 +282,6 @@ static void handle_gga(char *const *f, uint32_t nf, uint32_t now)
             g_gps.alt_cm = alt;
         }
     }
-    TX_RESTORE
 }
 
 /* line[0] = '$', NUL terminated, len = strlen. Validates the checksum and dispatches. */
@@ -390,7 +291,7 @@ static void process_line(char *line, uint32_t len)
     uint32_t nf = 0, star = 0, i;
     uint8_t cs = 0;
     int h1, h2;
-    uint32_t now = uptime_ms();
+    uint32_t now = node_millis();
 
     for (i = 1; i < len && line[i] != '*'; i++) {
         cs ^= (uint8_t)line[i];
@@ -428,74 +329,56 @@ static void process_line(char *line, uint32_t len)
     }
 }
 
-/* ---- thread ---- */
+/* ---- polling ---- */
 
-static void gps_thread_entry(ULONG arg)
+/* One received byte: assemble "$...\r\n" lines. */
+static void feed(char c)
 {
-    char line[LINE_MAX_LEN];
-    uint32_t line_len = 0;
-    uint32_t in_line = 0;
-    uint32_t last_cfg;
-
-    (void)arg;
-    g_gps.init_result = gps_init();
-    if (g_gps.init_result != GPS_INIT_OK) {
-        for (;;) {
-            tx_thread_sleep(MS_TO_TICKS(1000U));
+    if (c == '$') {
+        line[0] = '$';
+        line_len = 1;
+        in_line = true;
+    } else if (!in_line) {
+        return;
+    } else if (c == '\n' || c == '\r') {
+        in_line = false;
+        if (line_len > 1U) {
+            line[line_len] = '\0';
+            process_line(line, line_len);
         }
-    }
-
-    tx_thread_sleep(MS_TO_TICKS(BOOT_DELAY_MS));
-    send_config();
-    last_cfg = uptime_ms();
-
-    for (;;) {
-        uint32_t now;
-
-        while (ring_tail != ring_head) {
-            uint16_t tail = ring_tail;
-            char c;
-
-            __DMB();
-            c = (char)rx_ring[tail];
-            ring_tail = (uint16_t)((tail + 1U) & (RX_RING_SIZE - 1U));
-
-            if (c == '$') {
-                line[0] = '$';
-                line_len = 1;
-                in_line = 1;
-            } else if (!in_line) {
-                continue;
-            } else if (c == '\n' || c == '\r') {
-                in_line = 0;
-                if (line_len > 1U) {
-                    line[line_len] = '\0';
-                    process_line(line, line_len);
-                }
-            } else if (line_len >= LINE_MAX_LEN - 1U) {
-                g_gps.line_overflow++;
-                in_line = 0;
-            } else {
-                line[line_len++] = c;
-            }
-        }
-
-        now = uptime_ms();
-        if ((now - g_gps.last_rx_ms) >= SILENT_MS && (now - last_cfg) >= CFG_RESEND_MS) {
-            send_config();
-            last_cfg = now;
-        }
-
-        tx_thread_sleep(MS_TO_TICKS(POLL_MS));
+    } else if (line_len >= LINE_MAX_LEN - 1U) {
+        g_gps.line_overflow++;
+        in_line = false;
+    } else {
+        line[line_len++] = c;
     }
 }
 
-void gps_create(void)
+void gps_poll(void)
 {
-    if (tx_thread_create(&gps_thread, "gps", gps_thread_entry, 0,
-                         gps_thread_stack, sizeof(gps_thread_stack),
-                         GPS_THREAD_PRIORITY, GPS_THREAD_PRIORITY,
-                         TX_NO_TIME_SLICE, TX_AUTO_START) != TX_SUCCESS) {
-        Error_Handler();
+    uint8_t buf[READ_CHUNK];
+    size_t n;
+    uint32_t now;
+
+    if (!begun) {
+        return;
+    }
+    do {
+        n = node_uart_read(buf, sizeof(buf));
+        for (size_t i = 0; i < n; i++) {
+            feed((char)buf[i]);
+        }
+    } while (n == sizeof(buf));
+
+    now = node_millis();
+    if (!cfg_sent) {
+        if ((uint32_t)(now - begin_ms) >= BOOT_DELAY_MS) {      /* the module needs a moment after power-up */
+            send_config();
+            cfg_sent = true;
+            last_cfg_ms = now;
+        }
+    } else if ((uint32_t)(now - g_gps.last_rx_ms) >= SILENT_MS && (uint32_t)(now - last_cfg_ms) >= CFG_RESEND_MS) {
+        send_config();                          /* nothing valid for a while: the GPS may have started late */
+        last_cfg_ms = now;
     }
 }
