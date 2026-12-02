@@ -37,7 +37,7 @@ CHECK_BUILD = CAN_NODE / "build-check"
 TOOLS = ROOT / "tools"
 
 FLASH_KB, RAM_KB = 64, 32               # what an app may use (the other half of flash holds the update)
-SUBMODULES = ["cmsis_core", "cmsis_device_h5", "stm32h5xx_hal_driver", "threadx"]   # filex is not needed
+SUBMODULES = ["cmsis_core", "cmsis_device_h5", "stm32h5xx_hal_driver", "threadx"]   # the four submodules in .gitmodules
 OPTSR_CUR = 0x40022050                  # FLASH option status register; bit 31 is SWAP_BANK
 LOG_MAGIC = 0x4C4F4731
 LOG_HEADER = 12                         # magic, size, head (u32 each), then the ring buffer

@@ -1,15 +1,14 @@
-# Shared build rules for the STM32H5 + ThreadX boards (can_node/, vehicle_ecu/, base_station/).
+# Shared build rules for the STM32H5 + ThreadX boards (here: can_node/).
 #
 # Usage, from a board's CMakeLists.txt after project():
 #   include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/stm32h5_threadx.cmake)
 #   stm32h5_threadx_firmware(<target>
-#       DEVICE   STM32H563xx                       # CMSIS device define
+#       DEVICE   STM32H503xx                       # CMSIS device define (STM32H503xx here)
 #       LINKER   <path to .ld>
 #       SOURCES  <startup .s, low-level .S, app .c files...>
 #       [INCLUDE_DIRS <dirs...>]                   # extra include dirs for every library (e.g. a shared
-#                                                  # platform's tx_user.h / stm32h5xx_hal_conf.h / fx_user.h)
-#       [FILEX])                                   # also build Azure/Eclipse FileX (third_party/filex);
-#                                                  # the board then supplies fx_user.h
+#                                                  # platform's tx_user.h / stm32h5xx_hal_conf.h)
+#       [FILEX])                                   # unused in this repo: FileX is not a submodule here
 #
 # Builds ThreadX and the ST HAL as static libraries for that board (tx_user.h and stm32h5xx_hal_conf.h are
 # found in the board's Core/Inc or in INCLUDE_DIRS), links the .elf, writes .hex/.bin, and adds

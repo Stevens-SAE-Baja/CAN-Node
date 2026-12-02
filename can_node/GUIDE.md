@@ -29,11 +29,10 @@ Ubuntu or WSL:
 
 ```sh
 sudo apt install gcc-arm-none-eabi cmake gcc python3
-git submodule update --init third_party/cmsis_core third_party/cmsis_device_h5 \
-    third_party/stm32h5xx_hal_driver third_party/threadx
+git submodule update --init
 ```
 
-The node needs only those four submodules (not `filex`). The simulator needs only `gcc` and `python3`.
+The simulator needs only `gcc` and `python3`.
 To flash you also need a Black Magic Probe on the board's SWD header.
 
 ## First 5 minutes
@@ -193,7 +192,7 @@ pins or peripherals you take behind its back. Ask the firmware lead first.
 
 | Symptom | Likely cause and fix |
 |---|---|
-| `missing submodules` | Run the `git submodule update --init ...` line from Setup. |
+| `missing submodules` | Run `git submodule update --init`. |
 | `arm-none-eabi-gcc not found` | `sudo apt install gcc-arm-none-eabi` |
 | `no Black Magic Probe found` | Plug it in, check `ls /dev/serial/by-id`, or use `--port`. |
 | `no permission to open` | `sudo usermod -aG dialout $USER`, log in again. |

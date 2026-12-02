@@ -2,9 +2,6 @@ build/
 build-*/
 .cache/
 __pycache__/
-third_party/mm-iot-sdk/
-# runtime logs written by tools/telemetry_dash.py
-*.csv
 # OTA signing private key (the public key keys/ota_signing_pub.pem may be committed)
 keys/*key*.pem
 keys/*.key
