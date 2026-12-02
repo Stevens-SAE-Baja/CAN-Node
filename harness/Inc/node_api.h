@@ -1,5 +1,5 @@
 /*
- * CAN node app API: everything your app may call. Start with can_node/GUIDE.md.
+ * CAN node app API: everything your app may call. Start with GUIDE.md.
  *
  * You write three functions in apps/<your app>/app.c; the base firmware calls them:
  *
@@ -10,7 +10,7 @@
  * All three run in one thread, one at a time, so your own variables need no locking. The base firmware (CAN, heartbeat,
  * firmware update, watchdog) runs at a higher priority: slow or stuck app code cannot stop it.
  * The firmware knows no sensors. It gives you buses and pins; sensor drivers are ordinary code that uses the calls
- * below. Ready-made ones are in can_node/drivers (list them in app.cmake: APP_DRIVERS), or write your own in your app.
+ * below. Ready-made ones are in drivers (list them in app.cmake: APP_DRIVERS), or write your own in your app.
  * Functions that can fail return bool: true = it worked. On false the reason is in the log.
  */
 #ifndef NODE_API_H

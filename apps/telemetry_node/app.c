@@ -1,6 +1,6 @@
 /*
  * telemetry_node: the vehicle's GPS and IMU node. It runs the gps and bno086 drivers (user-level code, see
- * can_node/drivers) and sends their data as the standard frames of common/Inc/can_proto.h (types 1..9); the base
+ * drivers) and sends their data as the standard frames of common/Inc/can_proto.h (types 1..9); the base
  * firmware only sends the heartbeat and carries the frames. What it sends is set in config.h.
  *
  * The app decides WHEN a frame is due, frames.c builds the bytes, node_telemetry_send() hands them over:

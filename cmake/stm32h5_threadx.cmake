@@ -1,7 +1,7 @@
-# Shared build rules for the STM32H5 + ThreadX boards (here: can_node/).
+# Shared build rules for the STM32H5 + ThreadX boards (here: the CAN node).
 #
 # Usage, from a board's CMakeLists.txt after project():
-#   include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/stm32h5_threadx.cmake)
+#   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/stm32h5_threadx.cmake)
 #   stm32h5_threadx_firmware(<target>
 #       DEVICE   STM32H503xx                       # CMSIS device define (STM32H503xx here)
 #       LINKER   <path to .ld>

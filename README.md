@@ -36,11 +36,11 @@ sudo apt install gcc-arm-none-eabi cmake gcc python3
 The simulator needs only `gcc` and `python3`. Building needs `arm-none-eabi-gcc` and `cmake`. Flashing needs a Black
 Magic Probe on the board's SWD header.
 
-Read `can_node/GUIDE.md` to write an app. It covers the three functions an app has, recipes, sending on channels, pins,
+Read `GUIDE.md` to write an app. It covers the three functions an app has, recipes, sending on channels, pins,
 drivers (ready-made and your own), background tasks, the rules, LED codes and troubleshooting.
 
 The firmware gives an app buses and pins (I2C, SPI, UART, pulse counters, GPIO, CAN). It knows no sensors. The GPS
-receiver and the IMU are drivers in `can_node/drivers`: user-level code that an app lists in `app.cmake`
+receiver and the IMU are drivers in `drivers`: user-level code that an app lists in `app.cmake`
 (`set(APP_DRIVERS gps bno086)`) and calls like any other code of its own.
 
 Suggested workflow: one git branch per app, and run `./node check` before you open a pull request.
@@ -50,13 +50,13 @@ Suggested workflow: one git branch per app, and run `./node check` before you op
 | Path | What |
 |---|---|
 | `node` | The command line tool (Python 3, standard library only) |
-| `can_node/GUIDE.md` | How to write an app |
-| `can_node/apps/` | Apps: `starter` (template), `telemetry_node` (default), `examples/01_blink` .. `07_spi_thermocouple` |
-| `can_node/drivers/` | Ready-made sensor drivers, user-level code that uses only `node_api.h`: `gps/` (MTK3339 on the UART), `bno086/` (IMU on I2C). `sim_device.c` in each is the simulated chip, never built into the firmware |
-| `can_node/harness/` | `Inc/node_api.h`: the whole API. `Src/`: the layer between apps and the board (`node_board.c` thread and CAN, `node_pins.c` pins, counters and SPI, `node_bus.c` I2C and UART, `node_common.c`, `node_fault.c`); `sim/`: the PC simulator |
-| `can_node/Core/Src/` | Board firmware: `main.c`, `app_threadx.c` (LED and thread setup), `can_if.c` (FDCAN1), `ota.c` + `ota_port.c` (CAN firmware update), `wdg.c` (watchdog) |
-| `can_node/Core/Inc/board.h` | Pin map (the I2C and UART pins; the J4 pins are in `harness/Src/node_pins.c`) |
-| `can_node/CMakeLists.txt`, `can_node/STM32H503xx_FLASH.ld` | Build and linker script |
+| `GUIDE.md` | How to write an app |
+| `apps/` | Apps: `starter` (template), `telemetry_node` (default), `examples/01_blink` .. `07_spi_thermocouple` |
+| `drivers/` | Ready-made sensor drivers, user-level code that uses only `node_api.h`: `gps/` (MTK3339 on the UART), `bno086/` (IMU on I2C). `sim_device.c` in each is the simulated chip, never built into the firmware |
+| `harness/` | `Inc/node_api.h`: the whole API. `Src/`: the layer between apps and the board (`node_board.c` thread and CAN, `node_pins.c` pins, counters and SPI, `node_bus.c` I2C and UART, `node_common.c`, `node_fault.c`); `sim/`: the PC simulator |
+| `Core/Src/` | Board firmware: `main.c`, `app_threadx.c` (LED and thread setup), `can_if.c` (FDCAN1), `ota.c` + `ota_port.c` (CAN firmware update), `wdg.c` (watchdog) |
+| `Core/Inc/board.h` | Pin map (the I2C and UART pins; the J4 pins are in `harness/Src/node_pins.c`) |
+| `CMakeLists.txt`, `STM32H503xx_FLASH.ld` | Build and linker script |
 | `common/Inc/can_proto.h` | The CAN contract (see below) |
 | `cmake/` | `stm32h5_threadx.cmake` (ThreadX + HAL libraries, link, .hex/.bin, `flash`), `arm-none-eabi.cmake` |
 | `tools/` | `bmp_flash.py` (probe flasher, used by `node` and the `flash` target), `ota.py` (signing and pushing node images) |
@@ -72,20 +72,20 @@ same way, and the two copies must stay identical.
 
 ## Build options
 
-`./node build <app>` configures and builds `can_node/build`. By hand:
+`./node build <app>` configures and builds `build`. By hand:
 
 ```sh
-cmake -S can_node -B can_node/build -DUSER_APP=telemetry_node      # Debug by default
-cmake --build can_node/build -j
+cmake -S . -B build -DUSER_APP=telemetry_node      # Debug by default
+cmake --build build -j
 ```
 
 | Option | Default | |
 |---|---|---|
-| `-DUSER_APP=` | `telemetry_node` | App folder under `can_node/apps`, for example `examples/01_blink` |
+| `-DUSER_APP=` | `telemetry_node` | App folder under `apps`, for example `examples/01_blink` |
 | `-DNODE_ID=n` | `APP_NODE_ID` of the app | Node id 0..15; each node on the bus needs a unique id |
 
 An app sets its settings in its `app.cmake`: `APP_NODE_ID` (0..15), `APP_LOOP_MS` (1..1000) and `APP_DRIVERS`, the
-drivers from `can_node/drivers` to build into the app (default: none, for example `set(APP_DRIVERS gps bno086)`).
+drivers from `drivers` to build into the app (default: none, for example `set(APP_DRIVERS gps bno086)`).
 An unknown driver name stops the build and lists the drivers there are. The IMU rate is a parameter of
 `bno086_begin()`; `telemetry_node` sets it in its `config.h`. The image must fit in 64 KB of flash and 32 KB of RAM (the other half of
 flash holds the update). The toolchain is `arm-none-eabi-gcc` on PATH (or `-DARM_TOOLCHAIN_PATH=...`). `flash` uses a
@@ -128,16 +128,16 @@ to see them.
 A node is updated from the PC through the vehicle ECU. The PC runs `tools/ota.py`, the ECU checks the signature and
 relays the image over CAN (IDs `0x600..0x6FF`, 256 B blocks with CRC and retry), then sends COMMIT. The node swaps flash
 banks, boots in trial and confirms itself after 10 s. If the new image does not confirm, the old one runs again. The
-protocol is in `common/Inc/can_proto.h` ("Over-the-air firmware update") and `can_node/Core/Inc/ota.h`.
+protocol is in `common/Inc/can_proto.h` ("Over-the-air firmware update") and `Core/Inc/ota.h`.
 
 Only the firmware lead can sign: the private key `keys/ota_signing_key.pem` is not in git, and the ECU accepts only
 images signed with it (do not make a new one with `keygen`). Everybody else flashes with `./node flash`.
 
-In this repo use `tools/ota.py` only to sign a node image and push it. The image is `can_node/build/can_node.bin`:
+In this repo use `tools/ota.py` only to sign a node image and push it. The image is `build/can_node.bin`:
 
 ```sh
-python3 tools/ota.py sign can_node/build/can_node.bin --key keys/ota_signing_key.pem --target can_node [--version V]
-python3 tools/ota.py push 192.168.1.51 can_node/build/can_node.ota --node 3
+python3 tools/ota.py sign build/can_node.bin --key keys/ota_signing_key.pem --target can_node [--version V]
+python3 tools/ota.py push 192.168.1.51 build/can_node.ota --node 3
 ```
 
 The ECU side (UDP, trial and rollback, `info`, errors) is described in the ECU repo README. The node image has no
@@ -188,7 +188,7 @@ The Black Magic Probe needs `set mem inaccessible-by-default off` in gdb before 
   gap between the 4 byte header read and the full read is still required).
 - **Background tasks.** Up to 2, priority 21 (below the app thread at 20), 2 KB stacks, 5 tick time slice. Their stacks
   are only in the image when an app starts a task.
-- **LED D2 (PC12)**, owned by the led thread in `can_node/Core/Src/app_threadx.c`, polled every 50 ms:
+- **LED D2 (PC12)**, owned by the led thread in `Core/Src/app_threadx.c`, polled every 50 ms:
 
 | Pattern | Meaning |
 |---|---|

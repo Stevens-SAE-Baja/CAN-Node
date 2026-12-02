@@ -6,7 +6,7 @@
  * "ms" is the simulated time since start. Time is virtual: the simulator runs as fast as it can.
  *
  * Your code (drivers and app) is the real code. Only the world around it is fake: pins, an I2C chip, an SPI chip,
- * a serial device. The ready drivers in can_node/drivers come with a model of their chip (sim_device.c, built into
+ * a serial device. The ready drivers in drivers come with a model of their chip (sim_device.c, built into
  * the simulator when the app lists the driver in APP_DRIVERS). For I2C and the UART your hook is asked first and a
  * device model gets the call when it does not answer. A pin that a device model drives (the BNO086's INT) is the
  * device's, so sim_pin() is only asked for the other pins. Your sim_inputs.c and the driver models never collide.

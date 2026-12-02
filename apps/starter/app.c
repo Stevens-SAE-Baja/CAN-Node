@@ -1,5 +1,5 @@
 /*
- * Your app. The base firmware calls these three functions; see can_node/GUIDE.md.
+ * Your app. The base firmware calls these three functions; see GUIDE.md.
  * Try it first:  ./node sim starter
  */
 #include "node_api.h"

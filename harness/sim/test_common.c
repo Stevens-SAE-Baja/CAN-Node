@@ -1,8 +1,8 @@
 /*
  * Host test for node_common.c: node_vformat against snprintf, and CAN packing round trips.
  * Build and run with "./node check", or by hand:
- *   gcc -std=gnu11 -Wall -Wextra -fsanitize=address,undefined -I can_node/harness/Inc \
- *       can_node/harness/sim/test_common.c can_node/harness/Src/node_common.c -o /tmp/test_common && /tmp/test_common
+ *   gcc -std=gnu11 -Wall -Wextra -fsanitize=address,undefined -I harness/Inc \
+ *       harness/sim/test_common.c harness/Src/node_common.c -o /tmp/test_common && /tmp/test_common
  */
 #include <assert.h>
 #include <math.h>

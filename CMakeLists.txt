@@ -3,14 +3,14 @@
 cmake_minimum_required(VERSION 3.22)
 
 if(NOT CMAKE_TOOLCHAIN_FILE)
-    set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/../cmake/arm-none-eabi.cmake)
+    set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/cmake/arm-none-eabi.cmake)
 endif()
 
 project(can_node C ASM)
 
 # ---- The app: apps/<USER_APP>/app.c (+ more .c files) and app.cmake ----
-# USER_APP is a folder under can_node/apps (or an absolute path): starter, examples/01_blink, my_app, ...
-set(USER_APP "telemetry_node" CACHE STRING "App folder under can_node/apps, e.g. telemetry_node or examples/01_blink")
+# USER_APP is a folder under apps (or an absolute path): starter, examples/01_blink, my_app, ...
+set(USER_APP "telemetry_node" CACHE STRING "App folder under apps, e.g. telemetry_node or examples/01_blink")
 string(REGEX REPLACE "/+$" "" USER_APP "${USER_APP}")
 get_filename_component(APP_DIR "${USER_APP}" ABSOLUTE BASE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/apps)
 if(NOT EXISTS ${APP_DIR}/app.c)
@@ -71,7 +71,7 @@ foreach(drv IN LISTS APP_DRIVERS)
 endforeach()
 message(STATUS "App ${APP_NAME}: node id ${CFG_NODE_ID}, loop ${APP_LOOP_MS} ms, drivers: ${APP_DRIVERS}")
 
-include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/stm32h5_threadx.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/stm32h5_threadx.cmake)
 
 stm32h5_threadx_firmware(can_node
     DEVICE  STM32H503xx
@@ -96,7 +96,7 @@ stm32h5_threadx_firmware(can_node
         ${DRIVER_SOURCES}
         ${APP_SOURCES}
 )
-target_include_directories(can_node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../common/Inc
+target_include_directories(can_node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common/Inc
     ${CMAKE_CURRENT_SOURCE_DIR}/harness/Inc ${APP_DIR} ${DRIVER_INCLUDE_DIRS})
 target_compile_definitions(can_node PRIVATE CAN_NODE_ID=${CFG_NODE_ID} APP_LOOP_MS=${APP_LOOP_MS}
     APP_NAME="${APP_NAME}")

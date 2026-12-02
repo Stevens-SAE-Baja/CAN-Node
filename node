@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-node: write, simulate, build, flash and watch apps for the CAN node. Start with can_node/GUIDE.md.
+node: write, simulate, build, flash and watch apps for the CAN node. Start with GUIDE.md.
 
   ./node list                          the apps and the ready-made drivers there are
   ./node new <name>                    start your own app from the template
@@ -10,7 +10,7 @@ node: write, simulate, build, flash and watch apps for the CAN node. Start with 
   ./node log [--once]                  show what the app logged (node_log) through the probe
   ./node check                         test everything: sim and board build of every app, no warnings allowed
 
-<app> is a folder name in can_node/apps, like starter, 03_wheel_speed or examples/03_wheel_speed.
+<app> is a folder name in apps, like starter, 03_wheel_speed or examples/03_wheel_speed.
 Linux, WSL and macOS. Python 3 standard library only.
 """
 import sys
@@ -29,12 +29,11 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-CAN_NODE = ROOT / "can_node"
-APPS = CAN_NODE / "apps"
-HARNESS = CAN_NODE / "harness"
-DRIVERS = CAN_NODE / "drivers"
-BUILD = CAN_NODE / "build"
-CHECK_BUILD = CAN_NODE / "build-check"
+APPS = ROOT / "apps"
+HARNESS = ROOT / "harness"
+DRIVERS = ROOT / "drivers"
+BUILD = ROOT / "build"
+CHECK_BUILD = ROOT / "build-check"
 TOOLS = ROOT / "tools"
 
 FLASH_KB, RAM_KB = 64, 32               # what an app may use (the other half of flash holds the update)
@@ -92,7 +91,7 @@ def all_apps():
 
 def resolve_app(name):
     n = name.replace("\\", "/").strip("/")
-    for prefix in ("can_node/apps/", "apps/"):
+    for prefix in ("./apps/", "apps/"):
         if n.startswith(prefix):
             n = n[len(prefix):]
     apps = all_apps()
@@ -108,7 +107,7 @@ def resolve_app(name):
 
 
 def available_drivers():
-    """The ready-made drivers: a folder in can_node/drivers with <name>.c in it."""
+    """The ready-made drivers: a folder in drivers with <name>.c in it."""
     if not DRIVERS.is_dir():
         return []
     return sorted(d.name for d in DRIVERS.iterdir() if (d / f"{d.name}.c").is_file())
@@ -169,13 +168,13 @@ def cmd_new(args):
         die("app names use only lowercase letters, digits and _ (for example brake_sensor)")
     target = APPS / name
     if target.exists():
-        die(f"can_node/apps/{name} already exists. Pick another name, or edit that app.")
+        die(f"apps/{name} already exists. Pick another name, or edit that app.")
     if not (APPS / "starter").is_dir():
-        die("can_node/apps/starter is missing: restore it with git checkout can_node/apps/starter")
+        die("apps/starter is missing: restore it with git checkout apps/starter")
     target.mkdir()
     for f in ("app.c", "app.cmake"):
         shutil.copy(APPS / "starter" / f, target / f)
-    print(f"created can_node/apps/{name}. Edit app.c, then try: ./node sim {name}")
+    print(f"created apps/{name}. Edit app.c, then try: ./node sim {name}")
 
 
 # ---- simulator ----
@@ -226,7 +225,7 @@ def arm_build(app, build_dir, extra=()):
     need("cmake")
     need("arm-none-eabi-gcc")
     need_submodules()
-    r = run(["cmake", "-S", CAN_NODE, "-B", build_dir, f"-DUSER_APP={app}", *extra])
+    r = run(["cmake", "-S", ROOT, "-B", build_dir, f"-DUSER_APP={app}", *extra])
     if r.returncode != 0:
         return False, r.stdout
     out = r.stdout

@@ -4,7 +4,7 @@ You write a small C program. The node runs it next to the base firmware. You nev
 
 ```
   your app.c        ready drivers (gps, bno086)       user level: your code, in your app
-  your own drivers  can_node/drivers/<name>/
+  your own drivers  drivers/<name>/
         |                      |
         +------ node_api.h ----+          the only door to the firmware
                     |
@@ -47,7 +47,7 @@ To flash you also need a Black Magic Probe on the board's SWD header.
 ## First 5 minutes
 
 ```sh
-./node new my_app        # copies the template to can_node/apps/my_app
+./node new my_app        # copies the template to apps/my_app
 ./node sim my_app        # runs it on your PC, no board needed
 ./node build my_app      # builds the firmware, prints flash and RAM use
 ./node flash my_app      # programs the board (add --no-power if the board has its own supply)
@@ -78,7 +78,7 @@ Settings are in `apps/my_app/app.cmake`:
 ```cmake
 set(APP_NODE_ID 0)              # 0..15, unique on the bus
 set(APP_LOOP_MS 10)             # 1..1000
-set(APP_DRIVERS gps bno086)     # ready-made drivers from can_node/drivers (default: none)
+set(APP_DRIVERS gps bno086)     # ready-made drivers from drivers (default: none)
 ```
 
 The build also accepts `-DNODE_ID=` to override the node id. A name in `APP_DRIVERS` that does not exist stops the
@@ -193,7 +193,7 @@ library: no HAL, no ThreadX.
 
 ### Using a ready driver
 
-Two are in `can_node/drivers`. Add them to `app.cmake`, include the header, start them in `user_setup()`:
+Two are in `drivers`. Add them to `app.cmake`, include the header, start them in `user_setup()`:
 
 ```cmake
 set(APP_DRIVERS gps bno086)
@@ -227,7 +227,7 @@ because the chip is slow and needs waits. You do not see that in your code.
 ### Writing your own
 
 Put the driver in your app folder (any `.c` file there is built, see `examples/07_spi_thermocouple`). If other apps
-should share it, make `can_node/drivers/<name>/<name>.c` and `<name>.h` and list it in `APP_DRIVERS`.
+should share it, make `drivers/<name>/<name>.c` and `<name>.h` and list it in `APP_DRIVERS`.
 
 A small I2C driver for an LM75 temperature sensor (address 0x48, the temperature is in register 0, 0.125 C per step,
 11 bits, most significant byte first):
@@ -267,7 +267,7 @@ Rules for a driver:
 
 `./node sim` runs your real driver code. Only the world around it is fake. For a chip of your own, put the model in the
 app's `sim_inputs.c`: `sim_i2c()` (example 04), `sim_spi()` (example 07), `sim_uart()` and `sim_uart_tx()`, `sim_pin()`.
-Their descriptions are in `harness/sim/sim.h`. A driver in `can_node/drivers/<name>/` can bring its model as
+Their descriptions are in `harness/sim/sim.h`. A driver in `drivers/<name>/` can bring its model as
 `sim_device.c`, which registers itself with `sim_device_add()`. It is built into the simulator when the app lists the
 driver, never into the firmware. The two ready drivers have one, written from the chip's data, not from the driver code.
 
@@ -388,7 +388,7 @@ app asked.
 
 The harness is built on STM32 HAL and ThreadX. Your app can include `main.h` or `tx_api.h` and call them
 directly if the API has a gap (a second timer, a DAC). You then own the consequences: the harness does not know about
-pins or peripherals you take behind its back. Ask the firmware lead first. A driver in `can_node/drivers` never does
+pins or peripherals you take behind its back. Ask the firmware lead first. A driver in `drivers` never does
 this: it stays on `node_api.h`, so the simulator can run it.
 
 ## Troubleshooting
