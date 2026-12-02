@@ -183,19 +183,19 @@ def cmd_new(args):
 
 # ---- simulator ----
 
-def build_sim(app, cfg):
+def build_sim(app, cfg, defines=(), tag=""):
     """Compile the app with the simulator for this PC. Returns (executable, compiler output)."""
     need("gcc")
     out_dir = BUILD / "sim"
     out_dir.mkdir(parents=True, exist_ok=True)
-    exe = out_dir / app.replace("/", "_")
+    exe = out_dir / (app.replace("/", "_") + tag)
     sources = sorted((APPS / app).glob("*.c"))
     for d in cfg["APP_DRIVERS"]:        # the driver code and the model of its chip
         sources += sorted((DRIVERS / d).glob("*.c"))
     cmd = ["gcc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-fsanitize=address,undefined", "-pthread",
            "-Werror=implicit-function-declaration", "-Werror=return-type",
            "-Werror=incompatible-pointer-types", "-Werror=int-conversion",
-           f'-DAPP_NAME="{app}"', f"-DCAN_NODE_ID={cfg['APP_NODE_ID']}", f"-DAPP_LOOP_MS={cfg['APP_LOOP_MS']}",
+           *[f"-D{d}" for d in defines], f'-DAPP_NAME="{app}"', f"-DCAN_NODE_ID={cfg['APP_NODE_ID']}", f"-DAPP_LOOP_MS={cfg['APP_LOOP_MS']}",
            f'-DAPP_DRIVERS_TEXT="{" ".join(cfg["APP_DRIVERS"]) or "none"}"',
            "-I", HARNESS / "Inc", "-I", ROOT / "common" / "Inc", "-I", HARNESS / "sim", "-I", APPS / app,
            *[c for d in cfg["APP_DRIVERS"] for c in ("-I", DRIVERS / d)],
@@ -524,7 +524,7 @@ def check_sim_tasks(fail):
 
 
 def check_sched(fail):
-    """node_sched.c with 32 channels: telemetry before data, round robin among the due channels, the DESC pacing."""
+    """node_sched.c with 32 channels: heartbeat before data, round robin among the due channels, the DESC pacing."""
     exe = BUILD / "sim" / "test_sched"
     r = run(["gcc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-fsanitize=address,undefined", "-DCAN_NODE_ID=3",
              "-I", HARNESS / "Inc", "-I", ROOT / "common" / "Inc", HARNESS / "sim" / "test_sched.c",
@@ -537,7 +537,7 @@ def check_sched(fail):
     if r.returncode != 0:
         fail("test_sched", r.stdout)
     else:
-        print("ok    test_sched: telemetry first, fair round robin, DESC pacing and restart (32 channels)")
+        print("ok    test_sched: heartbeat first, fair round robin, DESC pacing and restart (32 channels)")
 
 
 def check_can_log(fail):
@@ -576,12 +576,12 @@ def check_telemetry(fail):
     exe, _ = build_sim("telemetry_node", read_settings("telemetry_node"))
 
     def imu_states(out):
-        return re.findall(r"IMU_STAT\s+(\w+)", out)
+        return [["absent", "init", "running", "error"][int(n)] for n in re.findall(r"imu_stat\s+state (\d)", out)]
 
     code, out = sim_output(exe, 6)
     states = imu_states(out)
-    samples = len(re.findall(r"IMU_ACCEL", out))
-    fixes = len(re.findall(r"GPS_POS", out))
+    samples = len(re.findall(r"ch4 imu_acc", out))
+    fixes = len(re.findall(r"ch0 gps_pos", out))
     if code != 0 or not states or states[-1] != "running" or samples < 200 or fixes < 3:
         fail("telemetry_node (sim, normal run)", out[-1500:])
         return
@@ -593,12 +593,29 @@ def check_telemetry(fail):
         states = imu_states(out)
         good = code == 0 and len(states) >= 2 and states[-1] == expect
         if mode == "absent":
-            good = good and set(states) == {"absent"} and "IMU_ACCEL" not in out
+            good = good and set(states) == {"absent"} and "ch4 imu_acc" not in out
         if not good:
             fail(f"telemetry_node (sim, SIM_BNO={mode}: IMU should end up {expect}, saw {sorted(set(states))})",
                  out[-1500:])
             return
     print("ok    telemetry_node: GPS and IMU drivers against the simulated chips, absent / nack / dies handled")
+
+
+def check_imu_100hz(fail):
+    """telemetry_node with the IMU at 100 Hz: every sample goes out, so imu_lin frames come every 10 ms and the GPS
+    configuration (written in small portions) never makes a gap. Once with the simulated GPS, once with none on the
+    UART for 40 s (the driver sends its configuration again after 30 s)."""
+    exe, _ = build_sim("telemetry_node", read_settings("telemetry_node"), ["TELEMETRY_IMU_RATE_HZ=100"], "_100hz")
+    log = BUILD / "sim" / "telemetry_100hz.can"
+    for what, seconds, env in (("GPS on", 8, {}), ("no GPS", 40, {"SIM_GPS": "absent"})):
+        r = run([exe, "--seconds", seconds, "--can-log", log], env={**os.environ, **env})
+        times = [int(x.split()[0]) for x in log.read_text().splitlines() if x.split()[1] == "450"] if r.returncode == 0 else []
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        if len(times) < 90 * (seconds - 1) or max(gaps) > 15:
+            fail(f"telemetry_node at 100 Hz, {what}: imu_lin frames {len(times)}, longest gap "
+                 f"{max(gaps) if gaps else '-'} ms (must be at most 15)", r.stdout[-800:])
+            return
+    print("ok    telemetry_node at 100 Hz: every IMU sample sent, no gap above 15 ms (GPS on, and 40 s without GPS)")
 
 
 def cmd_check(_args):
@@ -650,6 +667,7 @@ def cmd_check(_args):
         print(f"ok    {app:28} sim ok, board build ok: {size_text(flash, ram)}")
 
     check_telemetry(fail)
+    check_imu_100hz(fail)
 
     if failed:
         print(f"\ncheck FAILED: {len(failed)} problem(s)")

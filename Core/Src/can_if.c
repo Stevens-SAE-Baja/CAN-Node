@@ -7,14 +7,12 @@
  * else is rejected.
  * PA11 = FDCAN1_RX, PA12 = FDCAN1_TX (AF9) to a TCAN332 transceiver (no standby pin).
  *
- * Everything the node sends (heartbeat, telemetry, app channel data and descriptions, see common/Inc/can_proto.h and
- * can_channels.h) is chosen by harness/Src/node_sched.c, which the simulator runs too: a slot per telemetry type and
- * per channel holds the latest value, and each 1 ms loop pass the can thread asks node_sched_next() for the next frame
- * while the 3 element TX FIFO has room (telemetry first, then channel data round robin, then, only when nothing else
- * is due, the next piece of a channel description). The can thread puts the heartbeat; the app thread puts telemetry
- * (node_telemetry_send) and channel values (node_send). A full FIFO drops the frame (data_tx_fail). What is sent and
- * when is decided by the app (apps/telemetry_node does it for GPS and IMU); the heartbeat claims CAN_CAP_GPS /
- * CAN_CAP_IMU only after the first frame of that group went out, and CAN_CAP_USER once a channel is registered.
+ * Everything the node sends (heartbeat, app channel data and descriptions, see common/Inc/can_proto.h and
+ * can_channels.h) is chosen by harness/Src/node_sched.c, which the simulator runs too: each 1 ms loop pass the can
+ * thread asks node_sched_next() for the next frame while the 3 element TX FIFO has room (heartbeat first, then channel
+ * data round robin, then, only when nothing else is due, the next piece of a channel description). The can thread
+ * puts the heartbeat; the app thread puts channel values (node_send). A full FIFO drops the frame (data_tx_fail). What
+ * is sent and when is decided by the app; the heartbeat has CAN_CAP_USER once a channel is registered.
  */
 #include "can_if.h"
 #include "ota_port.h"
@@ -43,7 +41,6 @@ volatile struct can_node_status g_can_node = { .magic = CAN_NODE_STATUS_MAGIC };
 static FDCAN_HandleTypeDef hfdcan;
 
 static uint8_t data_hb_seq;
-static uint8_t data_caps;                   /* the heartbeat's GPS / IMU capabilities, grow as groups are sent */
 
 /* node_can_listen() table: grows only, so filters that are not used yet stay zero = disabled */
 static volatile uint32_t listen_id[NODE_CAN_LISTEN_MAX];
@@ -213,37 +210,21 @@ static void hb_put(void)
     uint8_t d[8] = {0};
 
     can_proto_put_u32le(&d[0], uptime_ms());
-    d[4] = (uint8_t)(data_caps | ((node_channels_registered() != 0U) ? CAN_CAP_USER : 0U));
+    d[4] = (node_channels_registered() != 0U) ? CAN_CAP_USER : 0U;
     d[5] = CAN_DATA_PROTO_VER;
     d[6] = data_hb_seq++;
-    node_sched_put_telemetry(CAN_DATA_HB, d);
+    node_sched_put_heartbeat(d);
 }
 
-/* Count what went out, and remember which groups this node really sends. */
+/* Count what went out. */
 static void sent_ok(const struct node_frame *f)
 {
-    uint32_t type = f->index;
-
     if (f->kind == NODE_FRAME_DATA) {
         g_can_node.app_tx++;
-        return;
-    }
-    if (f->kind == NODE_FRAME_DESC) {
+    } else if (f->kind == NODE_FRAME_DESC) {
         g_can_node.desc_tx++;
-        return;
-    }
-    g_can_node.data_tx++;
-    if (type == CAN_DATA_HB) {
-        g_can_node.hb_count++;
-    } else if (type <= CAN_DATA_GPS_TIME) {
-        data_caps |= CAN_CAP_GPS;
     } else {
-        data_caps |= CAN_CAP_IMU;
-    }
-    if (type == CAN_DATA_GPS_STAT) {
-        g_can_node.gps_groups++;
-    } else if (type == CAN_DATA_IMU_ACCEL) {
-        g_can_node.imu_groups++;
+        g_can_node.hb_count++;
     }
 }
 

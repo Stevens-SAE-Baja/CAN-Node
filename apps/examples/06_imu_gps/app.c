@@ -6,7 +6,8 @@
  * Mount the board with x pointing forward, then y is sideways.
  * The sensor drivers are user-level code: app.cmake lists them (APP_DRIVERS gps bno086), the app starts them
  * with gps_begin() and bno086_begin(), and calls gps_poll() in every loop. The firmware knows no sensors.
- * To send the raw GPS and IMU frames of the vehicle protocol instead, see apps/telemetry_node.
+ * To send the GPS and IMU on channels with the well-known names the dashboard knows (map, horizon), see
+ * apps/telemetry_node.
  */
 #include "node_api.h"
 #include "gps.h"

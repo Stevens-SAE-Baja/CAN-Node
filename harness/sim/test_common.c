@@ -12,7 +12,6 @@
 #include <string.h>
 
 #include "node_port.h"
-#include "node_telemetry.h"
 
 /* ---- what node_common.c needs from a port ---- */
 
@@ -22,8 +21,6 @@ static uint32_t last_channel;
 static int sent_count;
 
 static uint32_t fake_ms;
-static int telemetry_count;
-static uint32_t last_type;
 static int added_count;
 static uint32_t last_added;
 static bool pretend_stack;                  /* node_port_is_static() says no */
@@ -31,13 +28,6 @@ static bool pretend_stack;                  /* node_port_is_static() says no */
 uint32_t node_millis(void)
 {
     return fake_ms;
-}
-
-void node_port_telemetry_send(uint32_t type, const uint8_t data[8])
-{
-    last_type = type;
-    memcpy(last_data, data, 8);
-    telemetry_count++;
 }
 
 void node_port_log_line(const char *line, size_t len)
@@ -474,22 +464,6 @@ static void test_get(void)
     checked += 4;
 }
 
-static void test_telemetry(void)
-{
-    static const uint8_t frame[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
-
-    for (uint32_t type = CAN_DATA_GPS_POS; type <= CAN_DATA_IMU_STAT; type++) {
-        assert(node_telemetry_send(type, frame) && last_type == type && memcmp(last_data, frame, 8) == 0);
-    }
-    int before = telemetry_count;
-    fake_ms += 1000;
-    assert(!node_telemetry_send(CAN_DATA_HB, frame) && strstr(last_line, "type 0") != NULL);
-    assert(!node_telemetry_send(10, frame));
-    assert(!node_telemetry_send(1, NULL));
-    assert(telemetry_count == before);
-    checked += 12;
-}
-
 int main(void)
 {
     test_integers();
@@ -500,7 +474,6 @@ int main(void)
     test_refused();
     test_rate_limit();
     test_get();
-    test_telemetry();
     printf("test_common: %d checks passed\n", checked);
     return 0;
 }

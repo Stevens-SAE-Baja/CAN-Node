@@ -19,7 +19,6 @@ uint32_t node_millis(void) { return now; }
 void node_port_log_line(const char *line, size_t len) { fprintf(stderr, "log: %.*s\n", (int)len, line); }
 void node_port_can_send(uint32_t channel, const uint8_t data[8]) { node_sched_put_channel(channel, data); }
 void node_port_channel_added(uint32_t channel) { (void)channel; }
-void node_port_telemetry_send(uint32_t type, const uint8_t data[8]) { node_sched_put_telemetry(type, data); }
 bool node_port_is_static(const void *p, size_t len) { (void)p; (void)len; return true; }
 uint32_t node_port_lock(void) { return 0; }
 void node_port_unlock(uint32_t state) { (void)state; }
@@ -174,8 +173,8 @@ static void test_overload_is_fair(void)
     assert(min >= 99U && m.desc_sent == 0U);
 }
 
-/* Telemetry goes before channel data, lowest type first. */
-static void test_telemetry_first(void)
+/* The heartbeat goes before channel data. */
+static void test_heartbeat_first(void)
 {
     uint8_t d[8] = { 9, 0, 0, 0, 0, 0, 0, 0 };
     struct node_frame f;
@@ -185,13 +184,9 @@ static void test_telemetry_first(void)
     for (uint32_t c = 0; c < active; c++) {
         put(c, 1);
     }
-    node_sched_put_telemetry(CAN_DATA_IMU_STAT, d);
-    node_sched_put_telemetry(CAN_DATA_GPS_POS, d);
-    node_sched_put_telemetry(CAN_DATA_HB, d);
-    assert(node_sched_next(now, &f) && f.kind == NODE_FRAME_TELEMETRY && f.index == CAN_DATA_HB &&
-           f.id == can_data_id(CAN_DATA_HB, CAN_NODE_ID));
-    assert(node_sched_next(now, &f) && f.kind == NODE_FRAME_TELEMETRY && f.index == CAN_DATA_GPS_POS);
-    assert(node_sched_next(now, &f) && f.kind == NODE_FRAME_TELEMETRY && f.index == CAN_DATA_IMU_STAT);
+    node_sched_put_heartbeat(d);
+    assert(node_sched_next(now, &f) && f.kind == NODE_FRAME_HEARTBEAT && f.id == can_data_id(CAN_DATA_HB, CAN_NODE_ID) &&
+           f.data[0] == 9);
     uint32_t seen = 0, prev = 0;                                                      /* then the channels, in turn */
     for (uint32_t i = 0; i < active; i++) {
         assert(node_sched_next(now, &f) && f.kind == NODE_FRAME_DATA);
@@ -202,10 +197,6 @@ static void test_telemetry_first(void)
         m.sent[f.index]++;
     }
     assert(seen == (1U << active) - 1U);                                              /* nobody was left out */
-    /* the telemetry gap is 5 ms: a new value of the same type waits */
-    node_sched_put_telemetry(CAN_DATA_GPS_POS, d);
-    assert(!node_sched_next(now + 1, &f) || f.kind != NODE_FRAME_TELEMETRY);
-    assert(node_sched_next(now + NODE_TELEMETRY_GAP_MS, &f) && f.kind == NODE_FRAME_TELEMETRY);
     /* nothing is left: the next frames are descriptions or nothing, never stale data */
     for (uint32_t t = now + 1; t < now + 40U; t++) {
         if (node_sched_next(t, &f)) {
@@ -307,7 +298,7 @@ int main(void)
     assert(node_channels_registered() == 0x7FFFFFFFU && node_channels_generation() == NODE_CHANNELS - 1U);
     test_desc_pacing();                     /* first: it counts the pieces from the registration on */
     test_overload_is_fair();
-    test_telemetry_first();
+    test_heartbeat_first();
     test_new_registration();
     printf("test_sched: all checks passed\n");
     return 0;

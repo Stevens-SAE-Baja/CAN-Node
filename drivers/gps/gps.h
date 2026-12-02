@@ -6,8 +6,9 @@
  *     void user_loop(void)  { gps_poll(); struct gps_data g; if (gps_read(&g)) { ... } }
  *
  * gps_poll() reads the bytes that have arrived, assembles NMEA lines, checks the checksum and decodes RMC and GGA
- * (any talker) with integer code. One second after gps_begin() it sends PMTK314 (RMC + GGA only) and PMTK220 (1 Hz);
- * the configuration is sent again every 30 s while nothing valid arrives (the GPS may power up after the MCU).
+ * (any talker) with integer code. 1.25 s after gps_begin() it sends PMTK314 (RMC + GGA only) and PMTK220 (1 Hz),
+ * a few bytes per gps_poll() call; the configuration is sent again every 30 s while nothing valid arrives (the GPS may
+ * power up after the MCU).
  * Call gps_poll() at least every 100 ms (the UART buffers 512 bytes, about 500 ms of NMEA at 9600 baud).
  */
 #ifndef GPS_H
@@ -74,7 +75,7 @@ struct gps_data {
 };
 
 bool gps_begin(void);                                   /* opens the UART at 9600 baud; false: see the log */
-void gps_poll(void);                                    /* call in every user_loop(); never waits except to send PMTK */
+void gps_poll(void);                                    /* call in every user_loop(); never waits more than about 4 ms */
 void gps_get_snapshot(struct gps_fix_snapshot *s);
 bool gps_read(struct gps_data *out);                    /* false = no fix in the last 3 s (out is not touched) */
 

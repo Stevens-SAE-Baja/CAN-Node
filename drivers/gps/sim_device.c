@@ -4,9 +4,11 @@
  * comes before RMC, as on the real chip). After PMTK314 it sends only the sentences that were asked for, after PMTK220
  * at that rate. No fix for the first 2 s, then
  * a slow circle (5 m/s, 100 m radius). The clock starts at 12:00:00 UTC on 1 Dec 2026.
+ * SIM_GPS=absent: nobody is on the UART (the driver keeps sending its configuration).
  */
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "sim.h"
@@ -181,6 +183,11 @@ static const struct sim_device mtk3339 = {
 
 static void __attribute__((constructor)) register_device(void)
 {
+    const char *mode = getenv("SIM_GPS");
+
+    if (mode != NULL && strcmp(mode, "absent") == 0) {      /* nobody on the UART */
+        return;
+    }
     sim_device_add(&mtk3339);
     put_line("PMTK011,MTKGPS");         /* the banner a real module prints at power-up */
     put_line("PMTK010,001");

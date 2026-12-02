@@ -104,4 +104,8 @@ target_compile_definitions(can_node PRIVATE CAN_NODE_ID=${CFG_NODE_ID} APP_LOOP_
     APP_NAME="${APP_NAME}")
 # Only app and driver code gets these: a student's slip should stop the build, not become a warning in a log.
 set_source_files_properties(${APP_SOURCES} ${DRIVER_SOURCES} PROPERTIES COMPILE_OPTIONS
-    "-Werror=implicit-function-declaration;-Werror=return-type;-Werror=incompatible-pointer-types;-Werror=int-conversion;-Wno-double-promotion")
+    "-Os;-Werror=implicit-function-declaration;-Werror=return-type;-Werror=incompatible-pointer-types;-Werror=int-conversion;-Wno-double-promotion")
+# The harness and the shared channel code are built for size in every build type: the image must leave room for the app.
+set_source_files_properties(
+    harness/Src/node_common.c harness/Src/node_sched.c harness/Src/node_board.c harness/Src/node_pins.c
+    harness/Src/node_bus.c harness/Src/node_fault.c common/Src/can_channels.c PROPERTIES COMPILE_OPTIONS "-Os")

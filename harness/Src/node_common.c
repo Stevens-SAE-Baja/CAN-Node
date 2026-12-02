@@ -8,7 +8,6 @@
 #include <string.h>
 
 #include "node_port.h"
-#include "node_telemetry.h"
 
 #define LOG_LINE_MAX    120U
 #define FIELD_WIDTH_MAX 255U            /* wider fields are cut: keeps a bad format from stalling the app */
@@ -351,7 +350,7 @@ uint32_t node_channels_generation(void)
 /* A mistake in a fast loop would fill the log: a key (see below) complains at most once per second. Registering and
  * sending have their own keys per channel, so a mistake in user_setup() never hides one in user_loop(). Channels do
  * not hide each other's complaints either. The last key of each kind stands for "no valid channel" (and for the
- * telemetry and receive side). */
+ * receive side). */
 #define KEYS_PER_KIND   (NODE_CHANNELS + 1U)
 #define REG_KEY(ch)     (((ch) < NODE_CHANNELS) ? (ch) : NODE_CHANNELS)
 
@@ -681,16 +680,6 @@ bool node_send_values(uint32_t channel, const double *values, size_t count)
     }
     can_ch_pack(&d, values, frame);
     node_port_can_send(channel, frame);
-    return true;
-}
-
-bool node_telemetry_send(uint32_t type, const uint8_t data[8])
-{
-    if (type < CAN_DATA_GPS_POS || type > CAN_DATA_IMU_STAT || data == NULL) {
-        complain(true, NODE_CHANNELS, "telemetry send: type %u is not a GPS or IMU frame (1..9)", (unsigned)type);
-        return false;
-    }
-    node_port_telemetry_send(type, data);
     return true;
 }
 

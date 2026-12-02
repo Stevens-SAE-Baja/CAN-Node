@@ -288,89 +288,22 @@ bool node_task_start(const char *name, void (*entry)(void))
 /* ---- CAN ---- */
 
 /*
- * The frames are chosen by harness/Src/node_sched.c, the code the board's CAN thread runs: telemetry, then channel
+ * The frames are chosen by harness/Src/node_sched.c, the code the board's CAN thread runs: the heartbeat, then channel
  * data (round robin), then the pieces of the channel descriptions. At most one frame per simulated ms, like the board's
  * 1 ms pass. Every frame goes to the bus statistics, to the optional --can-log file and to a receiver that rebuilds the
  * descriptions from the DESC pieces, as the ECU does, and stops the simulation if they differ from what was registered.
  */
-#define TELEMETRY_TYPES     10U
-
-static const char *const telemetry_names[TELEMETRY_TYPES] = {
-    "HB", "GPS_POS", "GPS_VEL", "GPS_STAT", "GPS_TIME", "IMU_ACCEL", "IMU_LINACC", "IMU_GYRO", "IMU_QUAT", "IMU_STAT"
-};
-static const char *const imu_states[4] = { "absent", "init", "running", "error" };
 static const char *const type_names[CAN_CH_TYPES] = { "f32", "i32", "u32", "i16", "u16", "i8", "u8" };
 
 static bool emitted_this_ms;
 static uint32_t emitted_ms;
-static uint32_t telemetry_frames[TELEMETRY_TYPES];
+static uint32_t heartbeat_frames;
 static uint32_t channel_frames[NODE_CHANNELS];
 static uint32_t desc_frames;
-static uint8_t caps_sent;               /* CAN_CAP_GPS / CAN_CAP_IMU once such a frame went out, like the board */
 static uint8_t hb_seq;
 static FILE *can_log;                   /* --can-log FILE */
 
-static uint32_t get_u16(const uint8_t *d, uint32_t index)
-{
-    return (uint32_t)(uint16_t)node_get_i16(d, index);
-}
-
-/* The values of a telemetry frame as the receiver decodes them (layouts: common/Inc/can_proto.h). */
-static void decode_telemetry(uint32_t type, const uint8_t *d, char *out, size_t size)
-{
-    switch (type) {
-    case CAN_DATA_GPS_POS:
-        snprintf(out, size, "lat %.7f  lon %.7f", node_get_i32(d, 0) / 1e7, node_get_i32(d, 1) / 1e7);
-        break;
-    case CAN_DATA_GPS_VEL:
-        snprintf(out, size, "alt %.2f m  speed %.2f m/s  course %.2f deg", node_get_i32(d, 0) / 100.0,
-                 get_u16(d, 2) / 100.0, get_u16(d, 3) / 100.0);
-        break;
-    case CAN_DATA_GPS_STAT:
-        snprintf(out, size, "fix %u  quality %u  sats %u  hdop %.2f  fix age %s%u ms", d[0] & 1U, (d[0] >> 1) & 7U,
-                 d[1], get_u16(d, 1) / 100.0, (can_proto_get_u32le(&d[4]) == CAN_GPS_FIX_AGE_NEVER) ? "never " : "",
-                 (unsigned)can_proto_get_u32le(&d[4]));
-        break;
-    case CAN_DATA_GPS_TIME: {
-        uint32_t ms = can_proto_get_u32le(d);
-
-        snprintf(out, size, "%02u:%02u:%02u.%03u UTC  date %u.%u.%02u", (unsigned)(ms / 3600000U),
-                 (unsigned)(ms / 60000U % 60U), (unsigned)(ms / 1000U % 60U), (unsigned)(ms % 1000U), d[4], d[5], d[6]);
-        break;
-    }
-    case CAN_DATA_IMU_ACCEL:
-    case CAN_DATA_IMU_LINACC:
-    case CAN_DATA_IMU_GYRO: {
-        double unit = (type == CAN_DATA_IMU_GYRO) ? 0.1 : 0.01;     /* deg/s or m/s^2 per count */
-
-        snprintf(out, size, "x %.2f  y %.2f  z %.2f  accuracy %u  count %u", node_get_i16(d, 0) * unit,
-                 node_get_i16(d, 1) * unit, node_get_i16(d, 2) * unit, d[6], d[7]);
-        break;
-    }
-    case CAN_DATA_IMU_QUAT:
-        snprintf(out, size, "i %.4f  j %.4f  k %.4f  real %.4f", node_get_i16(d, 0) / 16384.0,
-                 node_get_i16(d, 1) / 16384.0, node_get_i16(d, 2) / 16384.0, node_get_i16(d, 3) / 16384.0);
-        break;
-    default:                            /* CAN_DATA_IMU_STAT */
-        snprintf(out, size, "%s  quat accuracy %u  heading accuracy %.2f deg  resets %u  i2c errors %u  rate %u Hz",
-                 imu_states[d[0] & 3U], d[1], get_u16(d, 1) / 100.0, d[4], d[5], d[6]);
-        break;
-    }
-}
-
-static void print_telemetry(const struct node_frame *f)
-{
-    char vals[120];
-    char hex[40];
-
-    decode_telemetry(f->index, f->data, vals, sizeof(vals));
-    for (size_t i = 0; i < 8U; i++) {
-        snprintf(&hex[i * 3U], sizeof(hex) - i * 3U, "%02X%s", f->data[i], (i < 7U) ? " " : "");
-    }
-    say("CAN", "id=0x%03X %-10s %s (%s)", (unsigned)f->id, telemetry_names[f->index], vals, hex);
-}
-
-/* How many decimals show a value of this field: as many as its scale needs (at most 6), 3 for floats. */
+/* How many decimals show a value of this field: as many as its scale needs (at most 7), 3 for floats. */
 static int decimals_of(const struct can_ch_field *fld)
 {
     double scale = fabs((double)fld->scale);
@@ -379,10 +312,10 @@ static int decimals_of(const struct can_ch_field *fld)
     if (fld->type == CAN_CH_F32) {
         return 3;
     }
-    for (dec = 0; dec < 6; dec++) {
+    for (dec = 0; dec < 7; dec++) {
         double x = scale * pow(10.0, dec);
 
-        if (x == 0.0 || fabs(x - round(x)) < 1e-4 * fmax(1.0, x)) {
+        if (x == 0.0 || (round(x) >= 1.0 && fabs(x - round(x)) < 1e-4 * x)) {
             break;
         }
     }
@@ -478,13 +411,8 @@ static void emit(const struct node_frame *f)
         fputc('\n', can_log);
     }
     switch (f->kind) {
-    case NODE_FRAME_TELEMETRY:
-        telemetry_frames[f->index]++;
-        if (f->index == CAN_DATA_HB) {
-            break;                      /* every second: not worth a line */
-        }
-        caps_sent |= (f->index <= CAN_DATA_GPS_TIME) ? CAN_CAP_GPS : CAN_CAP_IMU;
-        print_telemetry(f);
+    case NODE_FRAME_HEARTBEAT:
+        heartbeat_frames++;             /* every second: not worth a line */
         break;
     case NODE_FRAME_DATA:
         channel_frames[f->index]++;
@@ -517,21 +445,15 @@ static void put_heartbeat(void)
     uint8_t d[8] = {0};
 
     can_proto_put_u32le(&d[0], now_ms);
-    d[4] = (uint8_t)(caps_sent | ((node_channels_registered() != 0U) ? CAN_CAP_USER : 0U));
+    d[4] = (node_channels_registered() != 0U) ? CAN_CAP_USER : 0U;
     d[5] = CAN_DATA_PROTO_VER;
     d[6] = hb_seq++;
-    node_sched_put_telemetry(CAN_DATA_HB, d);
+    node_sched_put_heartbeat(d);
 }
 
 void node_port_can_send(uint32_t channel, const uint8_t data[8])
 {
     node_sched_put_channel(channel, data);
-    can_pass();
-}
-
-void node_port_telemetry_send(uint32_t type, const uint8_t data[8])
-{
-    node_sched_put_telemetry(type, data);
     can_pass();
 }
 
@@ -1322,14 +1244,6 @@ static void finish(void)
     alarm(0);
     printf("--- sim finished: %.3f s simulated, %u loops of %u ms ---\n", seconds, (unsigned)sim_loops,
            (unsigned)APP_LOOP_MS);
-    for (uint32_t t = 1; t < TELEMETRY_TYPES; t++) {
-        if (telemetry_frames[t] == 0U) {
-            continue;
-        }
-        printf("CAN %s: %u frames, %.1f per second\n", telemetry_names[t], (unsigned)telemetry_frames[t],
-               (seconds > 0.0) ? telemetry_frames[t] / seconds : 0.0);
-        app_fps += (seconds > 0.0) ? telemetry_frames[t] / seconds : 0.0;
-    }
     for (uint32_t c = 0; c < NODE_CHANNELS; c++) {
         struct can_ch_desc d;
 
@@ -1352,7 +1266,7 @@ static void finish(void)
         }
     }
     desc_fps = (seconds > 0.0) ? desc_frames / seconds : 0.0;
-    hb_fps = (seconds > 0.0) ? telemetry_frames[CAN_DATA_HB] / seconds : 0.0;
+    hb_fps = (seconds > 0.0) ? heartbeat_frames / seconds : 0.0;
     double load = (app_fps + desc_fps + hb_fps) * FRAME_BITS / BUS_BITRATE * 100.0;
     printf("bus load of this node: about %.0f %% of a 500 kbit/s bus (app %.0f frames/s, descriptions %.0f frames/s, "
            "heartbeat %.0f frame/s)\n", load, app_fps, desc_fps, hb_fps);

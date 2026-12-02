@@ -372,11 +372,6 @@ void node_port_channel_added(uint32_t channel)
     (void)channel;                              /* the CAN thread sees the new registration by itself */
 }
 
-void node_port_telemetry_send(uint32_t type, const uint8_t data[8])
-{
-    node_sched_put_telemetry(type, data);
-}
-
 uint32_t node_port_lock(void)
 {
     uint32_t primask = __get_PRIMASK();

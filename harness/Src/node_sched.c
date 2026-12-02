@@ -1,8 +1,8 @@
 /*
- * Which CAN frame goes out next: telemetry, then channel data, then channel descriptions (see node_port.h).
+ * Which CAN frame goes out next: the heartbeat, then channel data, then channel descriptions (see node_port.h).
  * Pure logic, no hardware: the board's CAN thread (Core/Src/can_if.c), the PC simulator and the tests use this same
  * code, so what the simulator shows is what the board sends.
- * RAM: 42 slots of 16 bytes, plus 232 bytes for the description that is being sent.
+ * RAM: 33 slots of 16 bytes, plus 232 bytes for the description that is being sent.
  */
 #include "node_port.h"
 #include "can_proto.h"
@@ -13,8 +13,6 @@
 #define CAN_NODE_ID             0U
 #endif
 
-#define TELEMETRY_SLOTS         10U         /* CAN_DATA_HB .. CAN_DATA_IMU_STAT */
-
 struct slot {
     uint8_t  data[8];
     uint8_t  dirty;                         /* written and not sent yet */
@@ -22,7 +20,7 @@ struct slot {
     uint32_t last_ms;                       /* when it was last sent */
 };
 
-static struct slot tel[TELEMETRY_SLOTS];
+static struct slot heartbeat;
 static struct slot chan[NODE_CHANNELS];
 static uint32_t next_channel;               /* round robin: the first channel to look at next time */
 
@@ -37,11 +35,9 @@ static void put(struct slot *s, const uint8_t data[8])
     node_port_unlock(lock);
 }
 
-void node_sched_put_telemetry(uint32_t type, const uint8_t data[8])
+void node_sched_put_heartbeat(const uint8_t data[8])
 {
-    if (type < TELEMETRY_SLOTS) {
-        put(&tel[type], data);
-    }
+    put(&heartbeat, data);
 }
 
 void node_sched_put_channel(uint32_t channel, const uint8_t data[8])
@@ -156,14 +152,12 @@ bool node_sched_next(uint32_t now, struct node_frame *f)
 {
     uint32_t lock = node_port_lock();
 
-    for (uint32_t t = 0; t < TELEMETRY_SLOTS; t++) {
-        if (take(&tel[t], now, NODE_TELEMETRY_GAP_MS, f->data)) {
-            node_port_unlock(lock);
-            f->kind = NODE_FRAME_TELEMETRY;
-            f->index = t;
-            f->id = can_data_id(t, CAN_NODE_ID);
-            return true;
-        }
+    if (take(&heartbeat, now, 0U, f->data)) {
+        node_port_unlock(lock);
+        f->kind = NODE_FRAME_HEARTBEAT;
+        f->index = 0U;
+        f->id = can_data_id(CAN_DATA_HB, CAN_NODE_ID);
+        return true;
     }
     for (uint32_t k = 0; k < NODE_CHANNELS; k++) {
         uint32_t c = (next_channel + k) % NODE_CHANNELS;

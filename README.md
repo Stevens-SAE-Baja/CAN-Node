@@ -57,7 +57,7 @@ Suggested workflow: one git branch per app, and run `./node check` before you op
 | `Core/Src/` | Board firmware: `main.c`, `app_threadx.c` (LED and thread setup), `can_if.c` (FDCAN1), `ota.c` + `ota_port.c` (CAN firmware update), `wdg.c` (watchdog) |
 | `Core/Inc/board.h` | Pin map (the I2C and UART pins; the J4 pins are in `harness/Src/node_pins.c`) |
 | `CMakeLists.txt`, `STM32H503xx_FLASH.ld` | Build and linker script |
-| `common/` | The CAN contract (see below): `Inc/can_proto.h`, `Inc/can_channels.h`, `Src/can_channels.c` (channel descriptions and value packing), `test/` (host test, `common/test/run.sh`) |
+| `common/` | The CAN contract (see below): `Inc/can_proto.h`, `Inc/can_channels.h`, `Inc/std_channels.h` (well-known channel names), `Src/can_channels.c` (channel descriptions and value packing), `test/` (host test, `common/test/run.sh`) |
 | `cmake/` | `stm32h5_threadx.cmake` (ThreadX + HAL libraries, link, .hex/.bin, `flash`), `arm-none-eabi.cmake` |
 | `tools/` | `bmp_flash.py` (probe flasher, used by `node` and the `flash` target), `ota.py` (signing and pushing node images) |
 | `keys/` | `ota_signing_pub.pem`; the private signing key is git-ignored |
@@ -67,7 +67,7 @@ Hardware schematics are kept separately from this repo.
 
 ## CAN contract
 
-`common/Inc/can_proto.h`, `common/Inc/can_channels.h` and `common/Src/can_channels.c` are the CAN contract. They exist
+`common/Inc/can_proto.h`, `can_channels.h`, `std_channels.h` and `common/Src/can_channels.c` are the CAN contract. They exist
 in both this repo and the ECU repo. Change them in both, in the same way, and the copies must stay identical (the
 test in `common/test` is the same in both too).
 
@@ -98,24 +98,15 @@ air). Flashing it over the probe would corrupt it. Ask the firmware lead to unsw
 ## CAN protocol
 
 Classic CAN 2.0, 500 kbit/s, 11-bit IDs, FDCAN1 on PA11 (RX) / PA12 (TX), AF9, TCAN332 transceiver, kernel clock HSE
-25 MHz, 80 % sample point. Node -> ECU only. The full contract is in `common/Inc/can_proto.h`.
+25 MHz, 80 % sample point. Node -> ECU only. The full contract is in `common/Inc/can_proto.h` and `can_channels.h`.
 
-ID = `0x200 | type << 4 | node` (node 0..15, type 0..9); node data is `0x200..0x29F`. App channels use `0x400..0x5FF`
+ID = `0x200 | type << 4 | node` (node 0..15, type 0); the heartbeat is `0x200 | node`. App channels use `0x400..0x5FF`
 and `0x700..0x70F`, see below. All frames are DLC 8, little endian.
 
 | Type | Name | Content |
 |---|---|---|
-| 0x0 | HB (every node, 1 s) | uptime ms, capability bits (`CAN_CAP_GPS`, `CAN_CAP_IMU`, `CAN_CAP_USER`), protocol version, sequence |
-| 0x1 | GPS_POS | latitude, longitude (deg x 1e7, i32) |
-| 0x2 | GPS_VEL | altitude (cm), ground speed (cm/s), course (deg x 100) |
-| 0x3 | GPS_STAT | fix valid, GGA quality, satellites, HDOP x 100, fix age ms |
-| 0x4 | GPS_TIME | UTC ms of day, day, month, year - 2000 |
-| 0x5 | IMU_ACCEL | x, y, z int16 in 0.01 m/s^2 (with gravity), accuracy 0..3, sample sequence |
-| 0x6 | IMU_LINACC | same layout, gravity removed |
-| 0x7 | IMU_GYRO | x, y, z int16 in 0.1 deg/s, accuracy 0..3, sample sequence |
-| 0x8 | IMU_QUAT | rotation vector i, j, k, real, int16 Q14 (16384 = 1.0) |
-| 0x9 | IMU_STAT (1 s) | state (`CAN_IMU_STATE_*`: absent / init / running / error), rotation accuracy, heading accuracy deg x 100, resets, I2C errors, rate Hz |
-| 0xA..0xF | reserved | the old app channels, retired and unused |
+| 0x0 | HB (every node, 1 s) | uptime ms, capability bits (`CAN_CAP_USER`), protocol version, sequence |
+| 0x1..0xF | reserved | the old fixed GPS and IMU frames and app channels, retired and unused |
 
 | IDs | Name | Content |
 |---|---|---|
@@ -128,10 +119,11 @@ recorded on the SD card. The node sends DESC frames only when no data is due (tw
 after each registration, then one piece every 100 ms), so they never delay data. The heartbeat has `CAN_CAP_USER` set
 once a channel is registered. See `GUIDE.md`, "Channels", and `common/Inc/can_channels.h` for the wire format.
 
-GPS frames go out as a POS / VEL / STAT / TIME group about once per second (POS and VEL only after the first fix;
-STAT + TIME at least every 1000 ms). IMU ACCEL / LINACC / GYRO / QUAT go out every 1000 / `TELEMETRY_IMU_RATE_HZ`
-ms while the IMU is running; IMU_STAT is always sent by `telemetry_node` with the IMU on, even when the sensor is not
-found.
+The GPS and IMU are channels like any other, sent by `telemetry_node` with the names of `common/Inc/std_channels.h`
+(`gps_pos`, `gps_vel`, `gps_fix`, `gps_time`, `imu_acc`, `imu_lin`, `imu_gyro`, `imu_quat`, `imu_peak`, `imu_stat`). GPS
+channels go out per new position (`gps_fix` and `gps_time` at least once a second, `gps_pos` and `gps_vel` only after
+the first fix). The IMU channels go out every 1000 / `TELEMETRY_IMU_RATE_HZ` ms while the IMU is running, `imu_peak`
+every 100 ms, `imu_stat` once a second, also when the sensor is not found.
 
 ## Firmware update over the air
 
@@ -161,7 +153,7 @@ for you):
 
 | Symbol | Content |
 |---|---|
-| `g_can_node` | CAN init result, counters (telemetry, channel data and description frames sent), bus-off, PSR/ECR |
+| `g_can_node` | CAN init result, counters (heartbeat, channel data and description frames sent), bus-off, PSR/ECR |
 | `g_gps` | GPS parser state and last fix (only in an app built with the `gps` driver) |
 | `g_imu` | BNO086 state, packet and I2C error counters (only in an app built with the `bno086` driver) |
 | `g_ota_stats` | CAN OTA counters: commands, blocks ok / duplicate, CRC failures, timeouts, updates |

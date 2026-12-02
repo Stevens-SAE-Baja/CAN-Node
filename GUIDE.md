@@ -20,9 +20,9 @@ ready-made drivers of this kind. You add them to your app with one line in `app.
 The base runs at a higher priority than your app. A slow or stuck app cannot stop the heartbeat, the firmware update or
 the watchdog.
 
-**The base does not send GPS or IMU frames.** The vehicle's GPS and IMU frames come from the app `telemetry_node` (the
-default app). Any other app, `starter` included, sends only the heartbeat and its own channels. If your node should also
-send the GPS or IMU frames, copy `apps/telemetry_node` and add your code, or send your own values on your channels.
+**The base sends only the heartbeat.** Everything else is a channel your app registers, the GPS and IMU too: they come
+from the app `telemetry_node` (the default app), which sends them on channels with well-known names. If your node should
+send your own data next to the GPS and IMU, copy `apps/telemetry_node` and add a channel 10.
 
 Honest limits, today:
 
@@ -98,13 +98,13 @@ Other `.c` files in your app folder are built too. `sim_inputs.c` is only for th
 | Listen to another node, react, handle a timeout (shares a field table with 03 through a header) | `examples/05_two_nodes` |
 | Use the ready IMU and GPS drivers, filter, send a peak as 16-bit integers with a scale | `examples/06_imu_gps` |
 | Talk to an SPI chip with your own driver code, send 16-bit values with a scale | `examples/07_spi_thermocouple` |
-| Send the vehicle's GPS and IMU frames | `telemetry_node` |
+| Send the vehicle's GPS and IMU on channels (and your own data next to them) | `telemetry_node` |
 
 `telemetry_node` is the real app of the vehicle's GPS and IMU node. It starts the two drivers, decides what is due
-(GPS group per new position, IMU samples at `TELEMETRY_IMU_RATE_HZ`, status once a second), packs the bytes in
-`frames.c` and sends them with `node_telemetry_send()` from `node_telemetry.h`. It also shows the GPS fix on the LED.
-What it sends is set in its `config.h`. `node_telemetry.h` is not in `node_api.h` on purpose: apps that do not send GPS
-or IMU frames never need it. `./node sim telemetry_node` prints every frame with its values.
+(GPS channels per new position, IMU samples at `TELEMETRY_IMU_RATE_HZ`, status once a second) and sends ten ordinary
+channels with `node_send()`, named as `common/Inc/std_channels.h` says (see "Well-known channels" below). It also shows
+the GPS fix on the LED. What it sends is set in its `config.h`; a part that is switched off registers no channels.
+`./node sim telemetry_node` prints every frame with its values.
 
 Run any of them: `./node sim examples/03_wheel_speed`. Each one with a sensor has a `sim_inputs.c` that fakes it.
 In the simulator you will see lines like these (a channel is printed once when you register it, then every frame
@@ -226,6 +226,16 @@ due, so a description never delays your data. If you send so much that data is d
 fits in, and the vehicle cannot name your channels: the simulator tells you. The wire format is in
 `common/Inc/can_channels.h`. `./node sim <app> --can-log FILE` writes every frame to a file, one per line:
 `time_ms id_hex data_hex`.
+
+### Well-known channels
+
+The dashboard and the recorder do more than list a channel when its name and field names are the ones in
+`common/Inc/std_channels.h`: `gps_pos` and `gps_vel` and `gps_fix` draw the map and the GPS card, `imu_quat` the horizon,
+`imu_acc` / `imu_lin` / `imu_gyro` / `imu_peak` / `imu_stat` the motion charts, and the recorder takes the date from
+`gps_time`. They are found by name on any node and with any channel number, so a second GPS node works too. The header
+lists every name, field, unit and the recommended type and scale. If you register one of these names, use exactly its
+fields. `apps/telemetry_node` sends all ten and is the model for your own app. Your other channels need no entry
+anywhere.
 
 ### What happens on the vehicle
 
@@ -450,8 +460,8 @@ prints what you use. Roughly:
 - Each background task: 2 KB of stack. The memory is only there if an app starts a task.
 - The UART buffer: 512 bytes.
 - Channels: about 1.4 KB of RAM for 32 of them (12 bytes to register one, 16 for its latest value, descriptions are
-  made on the fly and never stored). Flash: about 2 KB more than without channels, and about 7 KB more in an app that
-  sends (floating point and the checks).
+  made on the fly and never stored). Flash: about 5 KB more in an app that uses channels
+  (floating point and the checks). The harness is built for size (`-Os`) in every build type.
 - The two ready drivers with their tasks and buffers add about 5 KB of RAM and 18 KB of flash.
 
 A stack overflow resets the node and the log says so, with the name of the thread or task. Make big local arrays

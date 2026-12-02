@@ -3,7 +3,7 @@
  * Classic CAN 2.0 at 500 kbit/s, 11-bit IDs, node -> ECU data only. Every node (0..15) is symmetric: the node id
  * is the low nibble of each data ID. FDCAN kernel clock = 25 MHz HSE: 25 MHz / 1 = 25 MHz tq, 50 tq per bit
  * (1 sync + 39 + 10), sample point 80 %.
- * ID ranges: 0x200..0x29F node data (heartbeat, GPS, IMU; "Node data" section; types 0xA..0xF reserved);
+ * ID ranges: 0x200..0x20F node heartbeat ("Node heartbeat" section; 0x210..0x2FF reserved);
  * 0x400..0x5FF app channel data and 0x700..0x70F app channel descriptions (can_channels.h, shared with this file);
  * 0x600..0x6FF firmware update protocol (ECU -> node commands and node replies; "Over-the-air firmware update").
  * Defines and small static inline helpers only (no HAL include).
@@ -56,92 +56,28 @@ static inline int32_t can_proto_get_i32le(const uint8_t *p)
     return (int32_t)can_proto_get_u32le(p);
 }
 
-/* ---- Node data (node -> ECU telemetry) ----
+/* ---- Node heartbeat (node -> ECU) ----
  *
- * Every frame: classic CAN, DLC 8 (CAN_DATA_DLC), little endian multi-byte fields, 11-bit ID
- *     ID = CAN_ID_DATA_BASE (0x200) | (type << 4) | node_id        (node_id 0..15, type 0..15)
- * so 0x200..0x2FF is node data; filter with ID 0x200 mask CAN_ID_DATA_MASK (0x700) and decode the type and node
- * with can_data_type() / can_data_node(). Node data flows node -> ECU only; the ECU never sends it.
- *
- * Types:
- *   CAN_DATA_HB (0x0), every node, every CAN_DATA_HB_MS (1000 ms):
+ * Classic CAN, DLC 8 (CAN_DATA_DLC), little endian, ID = CAN_ID_DATA_BASE (0x200) | (type << 4) | node_id.
+ * Type CAN_DATA_HB (0x0), every node, every CAN_DATA_HB_MS (1000 ms):
  *     [0..3] node uptime ms u32, [4] capability bitmask (CAN_CAP_*), [5] CAN_DATA_PROTO_VER,
  *     [6] heartbeat sequence u8 (increments by 1 per heartbeat, wraps), [7] 0
- *   CAN_DATA_GPS_POS (0x1): [0..3] latitude deg * 1e7 i32 (south negative), [4..7] longitude deg * 1e7 i32
- *     (west negative). Last known position; valid only while GPS_STAT fix_valid = 1 (stale otherwise).
- *   CAN_DATA_GPS_VEL (0x2): [0..3] altitude MSL cm i32, [4..5] ground speed cm/s u16 (saturates at 65535),
- *     [6..7] course over ground deg * 100 u16 (0..35999). Last known values, valid while fix_valid = 1.
- *   CAN_DATA_GPS_STAT (0x3):
- *     [0] flags: bit 0 fix_valid (RMC status A), bits 1..3 GGA fix quality 0..7 (saturates at 7),
- *         bits 4..7 0
- *     [1] satellites in use u8 (saturates at 255)
- *     [2..3] HDOP * 100 u16 (saturates at 65535)
- *     [4..7] fix age ms u32: ms since the GPS last produced a valid fix, 0xFFFFFFFF = never
- *   CAN_DATA_GPS_TIME (0x4): [0..3] UTC milliseconds since midnight u32, [4] day 1..31, [5] month 1..12,
- *     [6] year - 2000, [7] 0. [4..6] are all 0 when the receiver has not reported a date yet.
  *
- *   CAN_DATA_IMU_ACCEL (0x5): [0..1] x, [2..3] y, [4..5] z: int16 LE, 0.01 m/s^2 (saturates at +-32767),
- *     [6] accuracy 0..3 (BNO08x status bits 1:0, 3 = best), [7] sample sequence u8 (increments per new sensor
- *     sample of this report, wraps). Accelerometer including gravity, sensor frame.
- *   CAN_DATA_IMU_LINACC (0x6): same layout as ACCEL; linear acceleration (gravity removed).
- *   CAN_DATA_IMU_GYRO (0x7): [0..1] x, [2..3] y, [4..5] z: int16 LE, 0.1 deg/s (saturates), [6] accuracy 0..3,
- *     [7] sample sequence u8. Calibrated gyroscope.
- *   CAN_DATA_IMU_QUAT (0x8): [0..1] i, [2..3] j, [4..5] k, [6..7] real: int16 LE, Q14 fixed point (1.0 = 16384),
- *     rotation vector (unit quaternion, sensor frame).
- *   CAN_DATA_IMU_STAT (0x9), every CAN_DATA_IMU_STAT_MS (1000 ms), always sent by a node built with the IMU even
- *     if the IMU is not found: [0] state (CAN_IMU_STATE_ABSENT 0 = never answered on the bus, INIT 1 = starting,
- *     RUNNING 2, ERROR 3 = was found but lost / re-initializing), [1] rotation vector accuracy 0..3,
- *     [2..3] heading accuracy deg * 100 u16 (rotation vector accuracy estimate), [4] sensor resets seen
- *     (saturates at 255), [5] I2C errors (saturates at 255), [6] configured report rate Hz, [7] 0
- *
- * IMU frames (only from a node with CAN_CAP_IMU) ACCEL, LINACC, GYRO and QUAT are sent every 1000 / rate ms (rate
- * = [6] of IMU_STAT, 1..100 Hz) carrying the latest sample, only while the state is RUNNING and only once that
- * report has produced at least one sample. All are the same instant to within a few ms (TX FIFO spreading).
- *
- * GPS frames (only from a node with CAN_CAP_GPS) are sent as a group, in the order POS, VEL, STAT, TIME, once per
- * new GPS RMC sentence (about 1 Hz). POS and VEL are left out of the group until the receiver has had a valid
- * fix at least once. If no RMC arrived for 1000 ms (GPS unplugged, no sentences), STAT + TIME are still sent every
- * 1000 ms so the ECU sees the GPS state (fix age keeps growing, fix_valid stays what it last was). Frames of a
- * group may be spread over a few ms (TX FIFO depth); the ECU should treat a group as complete at TIME.
- *
- * Types 0xA..0xF (IDs 0x2A0..0x2FF) are reserved and unused. The old "app channels 0..5" that used them are retired;
- * app channels now live in their own ID ranges and are self-describing, see can_channels.h.
+ * Everything else a node measures goes out as channels (can_channels.h; well-known names in std_channels.h).
+ * Types 0x1..0xF (IDs 0x210..0x2FF) are reserved. Protocol version 1 used 0x1..0x9 for fixed GPS and IMU frames and
+ * 0xA..0xF for six app channels; a version 2 ECU ignores them, so update the nodes and the ECUs together.
  */
 #define CAN_ID_DATA_BASE          0x200U
-#define CAN_ID_DATA_MASK          0x700U  /* (id & mask) == CAN_ID_DATA_BASE selects node data */
+#define CAN_ID_DATA_MASK          0x700U  /* (id & mask) == CAN_ID_DATA_BASE selects 0x200..0x2FF */
 #define CAN_NODE_ID_MAX           15U
 #define CAN_DATA_DLC              8U
-#define CAN_DATA_PROTO_VER        1U
+#define CAN_DATA_PROTO_VER        2U
 
 #define CAN_DATA_HB               0x0U
-#define CAN_DATA_GPS_POS          0x1U
-#define CAN_DATA_GPS_VEL          0x2U
-#define CAN_DATA_GPS_STAT         0x3U
-#define CAN_DATA_GPS_TIME         0x4U
-#define CAN_DATA_IMU_ACCEL        0x5U
-#define CAN_DATA_IMU_LINACC       0x6U
-#define CAN_DATA_IMU_GYRO         0x7U
-#define CAN_DATA_IMU_QUAT         0x8U
-#define CAN_DATA_IMU_STAT         0x9U
-/* 0xA..0xF: reserved (retired app channels, do not use; nodes.c counts such frames as bad) */
-
 #define CAN_DATA_HB_MS            1000U
-#define CAN_DATA_GPS_MAX_GAP_MS   1000U   /* STAT + TIME are sent at least this often */
-#define CAN_DATA_IMU_STAT_MS      1000U
 
-#define CAN_CAP_GPS               0x01U   /* HB [4] capability bits; GPS, IMU: once the node has sent such a frame */
-#define CAN_CAP_IMU               0x02U
-#define CAN_CAP_USER              0x04U   /* node may send app channels (can_channels.h) */
-
-#define CAN_IMU_STATE_ABSENT      0U      /* IMU_STAT [0] */
-#define CAN_IMU_STATE_INIT        1U
-#define CAN_IMU_STATE_RUNNING     2U
-#define CAN_IMU_STATE_ERROR       3U
-
-#define CAN_GPS_STAT_FIX_VALID    0x01U   /* STAT [0] bit 0 */
-#define CAN_GPS_STAT_QUAL_SHIFT   1U      /* STAT [0] bits 1..3 */
-#define CAN_GPS_STAT_QUAL_MASK    0x7U
-#define CAN_GPS_FIX_AGE_NEVER     0xFFFFFFFFUL
+/* HB [4] capability bits; 0x01 and 0x02 were GPS and IMU in version 1: reserved, always 0 */
+#define CAN_CAP_USER              0x04U   /* the node has registered at least one channel */
 
 static inline uint32_t can_data_id(uint32_t type, uint32_t node)
 {
@@ -158,7 +94,7 @@ static inline uint32_t can_data_node(uint32_t id)
     return id & 0xFU;
 }
 
-/* 1 if id is in the node data range 0x200..0x2FF. */
+/* 1 if id is in the range 0x200..0x2FF (heartbeat and reserved types). */
 static inline int can_is_data_id(uint32_t id)
 {
     return (id & CAN_ID_DATA_MASK) == CAN_ID_DATA_BASE;
@@ -176,7 +112,7 @@ static inline int can_is_data_id(uint32_t id)
  *     CAN_OTA_REPLY_BASE 0x680 | node   node -> ECU  reply (byte 0 = opcode echo, byte 1 = status)
  *
  * A node accepts only its own two ECU->node IDs (hardware filters); everything else is rejected. The node still
- * sends its normal node data (heartbeat, GPS, IMU) during an update. Only one OTA session per node at a time;
+ * sends its normal frames (heartbeat, channels) during an update. Only one OTA session per node at a time;
  * several nodes can be updated one after the other (the ECU should serialize them to keep the bus load sane).
  *
  * Replies: DLC 8, [0] = opcode echo, [1] = status (CAN_OTA_ST_*), [2..7] opcode specific, unused bytes 0. The node

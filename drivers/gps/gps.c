@@ -1,17 +1,19 @@
 /*
  * GPS receiver on the node UART (see gps.h). Plain app code: node_api.h and the standard library only.
- * 9600 8N1. Everything runs in the app thread inside gps_poll(), so nothing needs locking. Only the two short PMTK
- * configuration messages wait for the UART (about 70 ms in all, once).
+ * 9600 8N1. Everything runs in the app thread inside gps_poll(), so nothing needs locking. The two PMTK configuration
+ * messages are written a few bytes per gps_poll(), so no call waits more than about 4 ms.
  */
 #include "gps.h"
 
 #define GPS_BAUD                9600U
 #define LINE_MAX_LEN            96U
 #define MAX_FIELDS              24U
-#define BOOT_DELAY_MS           1000U
+#define BOOT_DELAY_MS           1250U
 #define SILENT_MS               5000U
 #define CFG_RESEND_MS           30000U
 #define READ_CHUNK              64U
+#define CFG_BYTES_PER_POLL      4U          /* about 4 ms at 9600 baud */
+#define CFG_BUF_LEN             96U
 
 struct gps_status g_gps;
 
@@ -22,6 +24,9 @@ static uint32_t last_cfg_ms;
 static char line[LINE_MAX_LEN];
 static uint32_t line_len;
 static bool in_line;
+static uint8_t cfg_buf[CFG_BUF_LEN];        /* the configuration sentences still to be written */
+static uint32_t cfg_len;
+static uint32_t cfg_pos;
 
 bool gps_begin(void)
 {
@@ -30,6 +35,7 @@ bool gps_begin(void)
     }
     begun = true;
     cfg_sent = false;
+    cfg_len = cfg_pos = 0;
     begin_ms = node_millis();
     in_line = false;
     return true;
@@ -37,33 +43,46 @@ bool gps_begin(void)
 
 /* ---- configuration ---- */
 
-/* Send "$<body>*XX\r\n". */
-static void send_pmtk(const char *body)
+/* Add "$<body>*XX\r\n" to the text that is waiting to be written. */
+static void add_pmtk(const char *body)
 {
     static const char hex[] = "0123456789ABCDEF";
-    uint8_t buf[LINE_MAX_LEN];
-    uint32_t n = 0;
     uint8_t cs = 0;
 
-    buf[n++] = '$';
-    while (*body != '\0' && n < LINE_MAX_LEN - 6U) {
+    cfg_buf[cfg_len++] = '$';
+    while (*body != '\0' && cfg_len < CFG_BUF_LEN - 6U) {
         cs ^= (uint8_t)*body;
-        buf[n++] = (uint8_t)*body++;
+        cfg_buf[cfg_len++] = (uint8_t)*body++;
     }
-    buf[n++] = '*';
-    buf[n++] = (uint8_t)hex[cs >> 4];
-    buf[n++] = (uint8_t)hex[cs & 0xFU];
-    buf[n++] = '\r';
-    buf[n++] = '\n';
-    (void)node_uart_write(buf, n);
+    cfg_buf[cfg_len++] = '*';
+    cfg_buf[cfg_len++] = (uint8_t)hex[cs >> 4];
+    cfg_buf[cfg_len++] = (uint8_t)hex[cs & 0xFU];
+    cfg_buf[cfg_len++] = '\r';
+    cfg_buf[cfg_len++] = '\n';
 }
 
 static void send_config(void)
 {
+    cfg_len = 0;
+    cfg_pos = 0;
     /* GLL 0, RMC 1, VTG 0, GGA 1, GSA 0, GSV 0, rest 0 */
-    send_pmtk("PMTK314,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0");
-    send_pmtk("PMTK220,1000");
+    add_pmtk("PMTK314,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0");
+    add_pmtk("PMTK220,1000");
     g_gps.config_sent++;
+}
+
+/* Write the next few bytes of the pending configuration. */
+static void write_config(void)
+{
+    uint32_t n = cfg_len - cfg_pos;
+
+    if (n > CFG_BYTES_PER_POLL) {
+        n = CFG_BYTES_PER_POLL;
+    }
+    if (n != 0U) {
+        (void)node_uart_write(&cfg_buf[cfg_pos], n);
+        cfg_pos += n;
+    }
 }
 
 /* ---- NMEA parsing (integer only) ---- */
@@ -381,4 +400,5 @@ void gps_poll(void)
         send_config();                          /* nothing valid for a while: the GPS may have started late */
         last_cfg_ms = now;
     }
+    write_config();
 }
