@@ -1,8 +1,9 @@
 /*
- * Host test for node_common.c: node_vformat against snprintf, and CAN packing round trips.
+ * Host test for node_common.c: node_vformat against snprintf, and the channel registry (registering, the mistakes
+ * that are refused, sending, node_get).
  * Build and run with "./node check", or by hand:
- *   gcc -std=gnu11 -Wall -Wextra -fsanitize=address,undefined -I harness/Inc \
- *       harness/sim/test_common.c harness/Src/node_common.c -o /tmp/test_common && /tmp/test_common
+ *   gcc -std=gnu11 -Wall -Wextra -fsanitize=address,undefined -I harness/Inc -I common/Inc \
+ *       harness/sim/test_common.c harness/Src/node_common.c common/Src/can_channels.c -lm -o /tmp/test_common
  */
 #include <assert.h>
 #include <math.h>
@@ -18,12 +19,14 @@
 static char last_line[256];
 static uint8_t last_data[8];
 static uint32_t last_channel;
-static char last_layout;
 static int sent_count;
 
 static uint32_t fake_ms;
 static int telemetry_count;
 static uint32_t last_type;
+static int added_count;
+static uint32_t last_added;
+static bool pretend_stack;                  /* node_port_is_static() says no */
 
 uint32_t node_millis(void)
 {
@@ -44,12 +47,34 @@ void node_port_log_line(const char *line, size_t len)
     last_line[len] = '\0';
 }
 
-void node_port_can_send(uint32_t channel, const uint8_t data[8], char layout)
+void node_port_can_send(uint32_t channel, const uint8_t data[8])
 {
     last_channel = channel;
     memcpy(last_data, data, 8);
-    last_layout = layout;
     sent_count++;
+}
+
+void node_port_channel_added(uint32_t channel)
+{
+    last_added = channel;
+    added_count++;
+}
+
+bool node_port_is_static(const void *p, size_t len)
+{
+    (void)p;
+    (void)len;
+    return !pretend_stack;
+}
+
+uint32_t node_port_lock(void)
+{
+    return 0;
+}
+
+void node_port_unlock(uint32_t state)
+{
+    (void)state;
 }
 
 /* ---- node_vformat ---- */
@@ -256,89 +281,213 @@ static void test_truncation(void)
     checked += 2;
 }
 
-/* ---- packing ---- */
+/* ---- channels ---- */
 
-static void test_packing(void)
+static const struct node_field wheel_fields[] = {
+    { "speed", "km/h", NODE_F32, 0 },
+    { "pulses", "Hz", NODE_F32, 0 },
+};
+static const struct node_field mixed_fields[] = {
+    { "temp", "deg C", NODE_I16, 0.25f },
+    { "count", "", NODE_U8, 0 },
+    { "big", "m", NODE_I32, 0.001f },
+};
+static const struct node_field too_big_fields[] = {
+    { "speed", "km/h", NODE_F32, 0 },
+    { "pulses", "Hz", NODE_F32, 0 },
+    { "temp", "deg C", NODE_I16, 0 },
+};
+
+#define COUNT(t) (sizeof(t) / sizeof((t)[0]))
+#define LOG_HAS(text) (strstr(last_line, text) != NULL)
+
+/* A refused registration: false, the log says why (text), nothing registered. */
+static void refused(bool ok, const char *text)
 {
+    assert(!ok);
+    if (!LOG_HAS(text)) {
+        fprintf(stderr, "expected \"%s\" in the log, got \"%s\"\n", text, last_line);
+        abort();
+    }
+    checked++;
+}
+
+/* Each call is a new mistake after more than a second: the complaint is not hidden by the rate limit. */
+#define REFUSED(call, text) do { fake_ms += 1000; refused((call), (text)); } while (0)
+
+static void test_register_and_send(void)
+{
+    struct can_ch_desc d;
+    uint32_t gen;
+
+    assert(node_channels_registered() == 0 && node_channels_generation() == 0);
+    assert(!node_channel_desc(0, &d));
+    assert(node_channel(0, "wheel", wheel_fields, COUNT(wheel_fields)));
+    assert(node_channels_registered() == 1 && node_channels_generation() == 1);
+    assert(added_count == 1 && last_added == 0);
+    assert(node_channel_desc(0, &d) && strcmp(d.name, "wheel") == 0 && d.fields == 2 &&
+           strcmp(d.field[1].name, "pulses") == 0 && strcmp(d.field[0].unit, "km/h") == 0 && d.field[0].type == CAN_CH_F32);
+
     /* f32: 12.5 = 0x41480000, little endian */
-    assert(node_can_send_f32(0, 12.5f, -1.0f));
-    assert(last_channel == 0 && last_layout == 'f');
+    assert(node_send(0, 12.5f, -1.0f));
     static const uint8_t f_expect[8] = { 0x00, 0x00, 0x48, 0x41, 0x00, 0x00, 0x80, 0xBF };
-    assert(memcmp(last_data, f_expect, 8) == 0);
-    assert(node_get_f32(last_data, 0) == 12.5f);
-    assert(node_get_f32(last_data, 1) == -1.0f);
-    assert(node_get_f32(last_data, 2) == 0.0f);
+    assert(last_channel == 0 && memcmp(last_data, f_expect, 8) == 0);
+    assert(node_get(wheel_fields, COUNT(wheel_fields), last_data, 0) == 12.5);
+    assert(node_get(wheel_fields, COUNT(wheel_fields), last_data, 1) == -1.0);
+    assert(node_get_f32(last_data, 1) == -1.0f);                    /* the raw getters still work */
+    assert(node_send(0, 1, 2));                                     /* integers are fine as values */
+    assert(node_get_f32(last_data, 0) == 1.0f);
 
-    assert(node_can_send_i32(5, -2, 0x01020304));
-    assert(last_channel == 5 && last_layout == 'i');
-    static const uint8_t i_expect[8] = { 0xFE, 0xFF, 0xFF, 0xFF, 0x04, 0x03, 0x02, 0x01 };
-    assert(memcmp(last_data, i_expect, 8) == 0);
-    assert(node_get_i32(last_data, 0) == -2);
-    assert(node_get_i32(last_data, 1) == 0x01020304);
-    assert(node_get_i32(last_data, 2) == 0);
+    /* the same again is fine and changes nothing; the same with another table of equal content as well */
+    gen = node_channels_generation();
+    assert(node_channel(0, "wheel", wheel_fields, COUNT(wheel_fields)));
+    assert(node_channels_generation() == gen && added_count == 1);
 
-    assert(node_can_send_i16(3, -1, 258, -32768, 32767));
-    assert(last_channel == 3 && last_layout == 'h');
-    static const uint8_t h_expect[8] = { 0xFF, 0xFF, 0x02, 0x01, 0x00, 0x80, 0xFF, 0x7F };
-    assert(memcmp(last_data, h_expect, 8) == 0);
-    assert(node_get_i16(last_data, 0) == -1);
-    assert(node_get_i16(last_data, 1) == 258);
-    assert(node_get_i16(last_data, 2) == -32768);
-    assert(node_get_i16(last_data, 3) == 32767);
-    assert(node_get_i16(last_data, 4) == 0);
+    /* mixed types and scales: i16 * 0.25, u8, i32 * 0.001; rounded to nearest, limited to the range */
+    assert(node_channel(31, "mixed", mixed_fields, COUNT(mixed_fields)));
+    assert(node_channels_registered() == 0x80000001U && last_added == 31 && added_count == 2);
+    assert(node_send(31, -20.5, 200, 1234.5678));
+    static const uint8_t m_expect[8] = { 0xAE, 0xFF, 200, 0x88, 0xD6, 0x12, 0x00, 0x00 };   /* -82, 200, 1234568 */
+    assert(last_channel == 31 && memcmp(last_data, m_expect, 7) == 0 && last_data[7] == 0);
+    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 0) == -20.5);
+    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 1) == 200.0);
+    assert(fabs(node_get(mixed_fields, COUNT(mixed_fields), last_data, 2) - 1234.568) < 1e-3);
+    assert(node_send(31, 1e9, 300, -1e12));                         /* limited to the range of each type */
+    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 0) == 8191.75);
+    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 1) == 255.0);
+    assert(fabs(node_get(mixed_fields, COUNT(mixed_fields), last_data, 2) + 2147483.648) < 0.5);
+    assert(node_send(31, NAN, -5, 0.0));                            /* NaN gives 0 in an integer, u8 stops at 0 */
+    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 0) == 0.0);
+    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 1) == 0.0);
+    checked += 30;
 
-    static const uint8_t raw[3] = { 1, 2, 3 };
-    assert(node_can_send_bytes(1, raw, 3));
-    static const uint8_t b_expect[8] = { 1, 2, 3, 0, 0, 0, 0, 0 };
-    assert(last_layout == 'b' && memcmp(last_data, b_expect, 8) == 0);
-    assert(node_can_send_bytes(1, NULL, 0));
-    assert(node_can_send_bytes(2, "12345678", 8));
+    /* special floats survive in an f32 */
+    assert(node_send(0, INFINITY, NAN));
+    assert(isinf(node_get(wheel_fields, 2, last_data, 0)) && isnan(node_get(wheel_fields, 2, last_data, 1)));
+    checked += 2;
+}
 
-    /* special floats survive */
-    assert(node_can_send_f32(0, INFINITY, NAN));
-    assert(isinf(node_get_f32(last_data, 0)) && isnan(node_get_f32(last_data, 1)));
+static void test_refused(void)
+{
+    static const struct node_field ok1[] = { { "a", "", NODE_U8, 0 } };
+    static const struct node_field dup_field[] = { { "a", "", NODE_U8, 0 }, { "a", "x", NODE_U8, 0 } };
+    static const struct node_field quote[] = { { "a\"b", "", NODE_U8, 0 } };
+    static const struct node_field ctl[] = { { "a", "m\n", NODE_U8, 0 } };
+    static const struct node_field bad_type[] = { { "a", "", (enum node_type)9, 0 } };
+    static const struct node_field nan_scale[] = { { "a", "", NODE_I16, NAN } };
+    static const struct node_field long_field[] = { { "abcdefghijkl", "", NODE_U8, 0 } };
+    static const struct node_field long_unit[] = { { "a", "kilometer", NODE_U8, 0 } };
+    static const struct node_field empty_field[] = { { "", "", NODE_U8, 0 } };
+    static const struct node_field null_field[] = { { NULL, "", NODE_U8, 0 } };
+    static const struct node_field nine[9] = { { "a", "", NODE_U8, 0 } };
+    static const struct node_field other[] = { { "a", "", NODE_U16, 0 } };
+    uint32_t mask = node_channels_registered();
+    int added = added_count;
 
-    /* errors: nothing is sent, the reason is logged */
-    int before = sent_count;
-    fake_ms = 5000;
-    assert(!node_can_send_f32(6, 1.0f, 2.0f));
-    assert(strstr(last_line, "channel 6") != NULL);
-    assert(!node_can_send_i32(100, 1, 2));
-    assert(!node_can_send_i16(6, 1, 2, 3, 4));
-    assert(!node_can_send_bytes(6, raw, 3));
-    fake_ms += 1000;
-    assert(!node_can_send_bytes(0, raw, 9));
-    assert(strstr(last_line, "9 bytes") != NULL);
-    assert(!node_can_send_bytes(0, NULL, 4));
-    assert(sent_count == before);
+    fake_ms = 100000;
+    REFUSED(node_channel(32, "x", ok1, 1), "channel 32 does not exist");
+    REFUSED(node_channel(5, NULL, ok1, 1), "the name is NULL");
+    REFUSED(node_channel(5, "x", NULL, 1), "field table is NULL");
+    REFUSED(node_channel(5, "x", ok1, 0), "needs 1 to 8 fields, you gave 0");
+    REFUSED(node_channel(5, "x", nine, 9), "needs 1 to 8 fields, you gave 9");
+    REFUSED(node_channel(5, "", ok1, 1), "channel name is empty");
+    REFUSED(node_channel(5, "0123456789abcdef", ok1, 1), "channel name is longer than 15");
+    REFUSED(node_channel(5, "a\"b", ok1, 1), "channel name has a character that is not allowed (position 1)");
+    REFUSED(node_channel(5, "a\\b", ok1, 1), "channel name has a character that is not allowed");
+    REFUSED(node_channel(5, "\x01", ok1, 1), "channel name has a character that is not allowed (position 0)");
+    REFUSED(node_channel(5, "x", quote, 1), "name of field 0 has a character that is not allowed");
+    REFUSED(node_channel(5, "x", ctl, 1), "unit of field 0 has a character that is not allowed (position 1)");
+    REFUSED(node_channel(5, "x", long_field, 1), "name of field 0 is longer than 11");
+    REFUSED(node_channel(5, "x", long_unit, 1), "unit of field 0 is longer than 7");
+    REFUSED(node_channel(5, "x", empty_field, 1), "name of field 0 is empty");
+    REFUSED(node_channel(5, "x", null_field, 1), "of field 0 is NULL or not static");
+    REFUSED(node_channel(5, "x", bad_type, 1), "field 0 (a) has no valid type");
+    REFUSED(node_channel(5, "x", nan_scale, 1), "scale of field 0 (a) is not a number");
+    REFUSED(node_channel(5, "x", dup_field, 2), "two fields are called \"a\"");
+    REFUSED(node_channel(5, "x", too_big_fields, COUNT(too_big_fields)),
+            "the fields need 10 bytes, 8 fit. Use i16 or i8 with a scale. Sizes: speed 4 + pulses 4 + temp 2");
+    pretend_stack = true;
+    REFUSED(node_channel(5, "x", ok1, 1), "the name is not in static memory");
+    pretend_stack = false;
+    assert(node_channels_registered() == mask && added_count == added);
 
-    /* the complaint comes once per second, not on every call */
-    fake_ms += 1000;
+    /* channel 0 is taken: the same content is fine, other content is refused; names are unique on the node */
+    assert(node_channel(0, "wheel", wheel_fields, COUNT(wheel_fields)));
+    REFUSED(node_channel(0, "wheel", other, 1), "already registered as \"wheel\" with other fields");
+    REFUSED(node_channel(0, "whee", wheel_fields, COUNT(wheel_fields)), "already registered as \"wheel\"");
+    REFUSED(node_channel(7, "wheel", ok1, 1), "the name \"wheel\" is already used by channel 0");
+    assert(node_channels_registered() == mask && added_count == added);
+
+    /* a table that is not static is refused, also for a field's strings */
+    pretend_stack = true;
+    REFUSED(node_channel(6, "ok", ok1, 1), "not in static memory");
+    pretend_stack = false;
+    assert(node_channel(6, "ok", ok1, 1) && node_channels_registered() == (mask | 1U << 6));
+
+    /* sending mistakes */
+    int sent = sent_count;
+    fake_ms += 5000;
+    REFUSED(node_send(33, 1), "node_send: channel 33 does not exist");
+    REFUSED(node_send(9, 1), "node_send(9): channel 9 is not registered. Call node_channel(9, ...)");
+    REFUSED(node_send(0, 1), "node_send(0): 1 values given but channel 0 (wheel) has 2 fields");
+    REFUSED(node_send(0, 1, 2, 3), "3 values given but channel 0 (wheel) has 2 fields");
+    REFUSED(node_send_values(0, NULL, 2), "2 fields");
+    assert(sent_count == sent);
+    checked += 3;
+}
+
+static void test_rate_limit(void)
+{
+    fake_ms += 10000;
     last_line[0] = '\0';
-    assert(!node_can_send_i32(7, 1, 2));
-    assert(strstr(last_line, "channel 7") != NULL);
+    assert(!node_send(20, 1) && LOG_HAS("channel 20 is not registered"));     /* the first complaint is said */
     last_line[0] = '\0';
     fake_ms += 999;
-    assert(!node_can_send_i32(8, 1, 2) && last_line[0] == '\0');
+    assert(!node_send(20, 1) && last_line[0] == '\0');                        /* the same again within 1 s: silent */
+    assert(!node_send(20, 1, 2) && last_line[0] == '\0');                     /* also with another kind of mistake */
+    assert(!node_send(21, 1) && LOG_HAS("channel 21 is not registered"));     /* another channel is not hidden */
     fake_ms += 1;
-    assert(!node_can_send_i32(9, 1, 2) && strstr(last_line, "channel 9") != NULL);
+    assert(!node_send(20, 1) && LOG_HAS("channel 20 is not registered"));     /* and after a second it is said again */
+    checked += 5;
+}
 
-    /* telemetry: only types 1..9 */
-    static const uint8_t frame[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
-    for (uint32_t type = CAN_DATA_GPS_POS; type <= CAN_DATA_IMU_STAT; type++) {
-        assert(node_telemetry_send(type, frame) && last_type == type && memcmp(last_data, frame, 8) == 0);
-    }
-    before = telemetry_count;
-    fake_ms += 1000;
-    assert(!node_telemetry_send(CAN_DATA_HB, frame) && strstr(last_line, "type 0") != NULL);
-    assert(!node_telemetry_send(CAN_DATA_USER_FIRST, frame));
-    assert(!node_telemetry_send(1, NULL));
-    assert(telemetry_count == before);
+static void test_get(void)
+{
+    uint8_t d[8] = { 0xFF, 0xFF, 0x10, 0x27, 0x80, 0, 0, 0 };
+
+    assert(node_get(mixed_fields, COUNT(mixed_fields), d, 0) == -0.25);         /* i16 -1 * 0.25 */
+    assert(node_get(mixed_fields, COUNT(mixed_fields), d, 1) == 16.0);          /* u8 0x10 */
+    fake_ms += 5000;
+    assert(node_get(mixed_fields, COUNT(mixed_fields), d, 3) == 0.0 && LOG_HAS("index 3"));
+    assert(node_get(NULL, 2, d, 0) == 0.0);
+    assert(node_get(wheel_fields, 2, NULL, 0) == 0.0);
+    assert(node_get(wheel_fields, 0, d, 0) == 0.0);
+    checked += 6;
 
     /* getters tolerate bad input */
     assert(node_get_f32(NULL, 0) == 0.0f && node_get_i32(NULL, 0) == 0 && node_get_i16(NULL, 0) == 0);
-    assert(node_get_i32(last_data, 99) == 0);
-    checked += 40;
+    assert(node_get_i32(d, 99) == 0);
+    static const uint8_t h[8] = { 0xFF, 0xFF, 0x02, 0x01, 0x00, 0x80, 0xFF, 0x7F };
+    assert(node_get_i16(h, 0) == -1 && node_get_i16(h, 1) == 258 && node_get_i16(h, 2) == -32768 &&
+           node_get_i16(h, 3) == 32767 && node_get_i16(h, 4) == 0);
+    assert(node_get_i32(h, 0) == 0x0102FFFF && node_get_i32(h, 1) == 0x7FFF8000);
+    checked += 4;
+}
+
+static void test_telemetry(void)
+{
+    static const uint8_t frame[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+
+    for (uint32_t type = CAN_DATA_GPS_POS; type <= CAN_DATA_IMU_STAT; type++) {
+        assert(node_telemetry_send(type, frame) && last_type == type && memcmp(last_data, frame, 8) == 0);
+    }
+    int before = telemetry_count;
+    fake_ms += 1000;
+    assert(!node_telemetry_send(CAN_DATA_HB, frame) && strstr(last_line, "type 0") != NULL);
+    assert(!node_telemetry_send(10, frame));
+    assert(!node_telemetry_send(1, NULL));
+    assert(telemetry_count == before);
+    checked += 12;
 }
 
 int main(void)
@@ -347,7 +496,11 @@ int main(void)
     test_text();
     test_doubles();
     test_truncation();
-    test_packing();
+    test_register_and_send();
+    test_refused();
+    test_rate_limit();
+    test_get();
+    test_telemetry();
     printf("test_common: %d checks passed\n", checked);
     return 0;
 }

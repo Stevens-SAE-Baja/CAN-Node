@@ -29,8 +29,9 @@ Honest limits, today:
 - The harness has not been run on real hardware yet. Expect to find bugs, and tell the firmware lead.
 - The GPS and IMU drivers were proven on hardware only in their old form, inside the base firmware. As user-level
   drivers on top of the harness they have run only in the simulator so far.
-- The vehicle ECU receives app channels but ignores them (it counts them in `g_nodes.rx_bad`), and the dashboard does
-  not show them. To see your messages use another node, a USB-CAN adapter, or the simulator.
+- Channels (`node_channel`, `node_send`) have run only in the simulator and in host tests, not on a board yet. The
+  vehicle ECU side (dashboard, SD card) is in the ECU repo. Until you have seen your channel there, trust the
+  simulator's lines and tell the firmware lead what you find.
 
 ## Setup
 
@@ -94,9 +95,9 @@ Other `.c` files in your app folder are built too. `sim_inputs.c` is only for th
 | Read a button, debounce, send changes | `examples/02_button` |
 | Measure wheel speed from a pulse sensor | `examples/03_wheel_speed` |
 | Read an analog sensor through an I2C ADC | `examples/04_i2c_adc` |
-| Listen to another node, react, handle a timeout | `examples/05_two_nodes` |
-| Use the ready IMU and GPS drivers, filter, send a peak | `examples/06_imu_gps` |
-| Talk to an SPI chip with your own driver code | `examples/07_spi_thermocouple` |
+| Listen to another node, react, handle a timeout (shares a field table with 03 through a header) | `examples/05_two_nodes` |
+| Use the ready IMU and GPS drivers, filter, send a peak as 16-bit integers with a scale | `examples/06_imu_gps` |
+| Talk to an SPI chip with your own driver code, send 16-bit values with a scale | `examples/07_spi_thermocouple` |
 | Send the vehicle's GPS and IMU frames | `telemetry_node` |
 
 `telemetry_node` is the real app of the vehicle's GPS and IMU node. It starts the two drivers, decides what is due
@@ -106,10 +107,12 @@ What it sends is set in its `config.h`. `node_telemetry.h` is not in `node_api.h
 or IMU frames never need it. `./node sim telemetry_node` prints every frame with its values.
 
 Run any of them: `./node sim examples/03_wheel_speed`. Each one with a sensor has a `sim_inputs.c` that fakes it.
-In the simulator you will see lines like:
+In the simulator you will see lines like these (a channel is printed once when you register it, then every frame
+decoded with its names and units):
 
 ```
-[   1.000] CAN  id=0x2A1 ch0  f32  6.100  21.180  (A4 32 C3 40 4A 71 A9 41)
+[   0.000] CAN  channel 0 "wheel": speed (f32, km/h), pulses (f32, Hz), 8 bytes, DATA id 0x401
+[   0.950] CAN  ch0 wheel  speed 6.100 km/h  pulses 21.180 Hz
 [   1.025] LOG  button pressed
 [   3.050] LED  on
 [   1.025] PIN  PIN_CS2 = high
@@ -126,8 +129,8 @@ the reason is in the log.
 | Time | `node_millis`, `node_sleep_ms` |
 | Log | `node_log` (like printf: `%d %u %x %c %s %f`, width, precision) |
 | LED | `node_led`, `node_led_auto` |
-| CAN send | `node_can_send_f32`, `node_can_send_i32`, `node_can_send_i16`, `node_can_send_bytes` |
-| CAN receive | `node_can_listen`, `node_get_f32`, `node_get_i32`, `node_get_i16`, `node_id` |
+| CAN send | `node_channel`, `node_send` (`node_send_values`), `struct node_field`, `enum node_type` |
+| CAN receive | `node_can_listen`, `node_get`, `node_get_f32`, `node_get_i32`, `node_get_i16`, `node_id` |
 | Pins | `node_pin_mode`, `node_pin_write`, `node_pin_read`, `node_pin_wait` |
 | Pulse counter | `node_counter_begin`, `node_counter_read`, `node_counter_hz` |
 | I2C (header J5) | `node_i2c_begin`, `node_i2c_write`, `node_i2c_read`, `node_i2c_write_reg`, `node_i2c_read_regs`, `node_i2c_last_error`, `node_i2c_log_errors` |
@@ -135,27 +138,116 @@ the reason is in the log.
 | UART (header J4) | `node_uart_begin`, `node_uart_write`, `node_uart_read`, `node_uart_errors` |
 | Background tasks | `node_task_start`, `node_lock`, `node_unlock` |
 
-## Sending and choosing channels
+## Channels: getting your data to the vehicle
 
-You own 6 channels, 0 to 5. A channel is one 8-byte CAN message. Pick a layout for each channel, write it down, and
-use the same one in the receiver.
+A channel is a named group of 1 to 8 values that you send together. You describe it once, then send values. The vehicle
+ECU learns the description from the bus, so your channel shows up and is recorded without any change anywhere else.
 
-| Call | Bytes (all little endian) |
-|---|---|
-| `node_can_send_f32(ch, a, b)` | 0..3 float a, 4..7 float b |
-| `node_can_send_i32(ch, a, b)` | 0..3 int32 a, 4..7 int32 b |
-| `node_can_send_i16(ch, a, b, c, d)` | 0..1 a, 2..3 b, 4..5 c, 6..7 d (int16) |
-| `node_can_send_bytes(ch, data, len)` | the bytes, rest zero (len 0..8) |
+A complete small example, a node with a temperature sensor and a fan:
 
-The CAN ID is `0x200 | (10 + channel) << 4 | node id`. Example: node 3, channel 2 is
-`0x200 | 12 << 4 | 3 = 0x200 | 0xC0 | 0x3 = 0x2C3`.
+```c
+#include "node_api.h"
 
-Each channel sends at most once every 10 ms. If you send faster, only the newest value goes out. Send only when you
-have something new, and keep the total low: the bus is shared.
+/* One row per value: name, unit, type, scale. "static const": the node keeps pointers to this table and to the
+ * strings in it, so it must not live on the stack. */
+static const struct node_field engine_fields[] = {
+    { "temp", "deg C", NODE_I16, 0.01f },       /* sent as a 16-bit integer in steps of 0.01 deg C */
+    { "fan",  "",      NODE_U8,  0 },           /* 0 or 1; scale 0 means 1 */
+};
 
-Receiving: call `node_can_listen(from_node, channel)` in `user_setup()` (up to 8). Then `user_on_can()` gets each
-message, and you unpack with `node_get_f32(msg->data, 0)`, `node_get_i32` or `node_get_i16`. The index counts values, not bytes.
-You cannot listen to your own node id. Messages you did not ask for are never delivered.
+void user_setup(void)
+{
+    /* channel number 0..31, name, the table, how many rows it has */
+    node_channel(0, "engine", engine_fields, 2);
+}
+
+void user_loop(void)
+{
+    float temp_c = 87.25f;                      /* read your sensor here */
+
+    node_send(0, temp_c, 1);                    /* one value per row, in the order of the table */
+}
+```
+
+`node_send` takes any number type and does the rounding for you. Send when you have a new value; each channel goes out at
+most once every 10 ms, and if you send faster only the newest value goes out. In the simulator the registration shows
+once, then every frame decoded:
+
+```
+[   0.000] CAN  channel 0 "engine": temp (i16, deg C, x0.01), fan (u8), 3 bytes, DATA id 0x400
+[   0.001] CAN  ch0 engine  temp 87.25 deg C  fan 1
+```
+
+### Types
+
+| Type | Bytes | Range of the raw value | Use it for |
+|---|---|---|---|
+| `NODE_F32` | 4 | about -3.4e38 .. 3.4e38, 7 digits | any measurement, when you do not need to save bytes |
+| `NODE_I32` | 4 | -2 147 483 648 .. 2 147 483 647 | big signed numbers: positions, encoder counts |
+| `NODE_U32` | 4 | 0 .. 4 294 967 295 | counters, time stamps |
+| `NODE_I16` | 2 | -32 768 .. 32 767 | a measurement with a scale (see below) |
+| `NODE_U16` | 2 | 0 .. 65 535 | a positive measurement with a scale, counts |
+| `NODE_I8` | 1 | -128 .. 127 | small signed numbers |
+| `NODE_U8` | 1 | 0 .. 255 | states, flags, buttons, percent |
+
+The scale turns the raw integer into the physical value: physical = raw x scale. The range you can send is the raw range
+times the scale, and the smallest step is the scale. `{ "temp", "deg C", NODE_I16, 0.01f }` sends -327.68 .. 327.67 in
+steps of 0.01. A value outside the range is limited to the end of the range (it does not wrap around), and a value
+between two steps is rounded to the nearest one.
+
+Use `NODE_I16` or `NODE_U16` with a scale when you know the range and the step you need. All the values of a channel
+must fit in 8 bytes together, and 4 floats do not: 4 x i16 do. Fewer bytes also means less load on the bus. Use `NODE_F32`
+when the range is wide or unknown, and an integer type with scale 0 for counts and states. If the fields need more than
+8 bytes, the node refuses the channel and the log lists the sizes: use a smaller type with a scale, or split it into two
+channels.
+
+### Rules
+
+All of them are checked. A mistake gives `false` and one line in the log that says what to change (`./node sim` shows
+the same line).
+
+- Channel numbers 0 to 31, each used once on your node. Names are unique on your node too.
+- Channel name: 1 to 15 characters. Field name: 1 to 11, unique in the channel. Unit: 0 to 7 (`""` for none). Only
+  printable ASCII, no `"` and no `\`.
+- 1 to 8 fields, 8 bytes in total.
+- The table and every string in it are not copied. Make the table `static const` and write the names as string literals.
+  A table or a name on the stack is refused.
+- Register in `user_setup()` (later is allowed). Calling `node_channel()` again for the same channel with the same content
+  is fine, with different content it is refused. Send only after registering.
+- `node_send` needs exactly one value per field.
+- A node that has registered a channel says so in its heartbeat (`CAN_CAP_USER`).
+- If you change what a channel means, give it another name. When a node starts with new firmware, the vehicle forgets
+  what it learned from the old one.
+
+IDs, in case you watch the bus with an adapter: data is `0x400 | channel << 4 | node id`. Node 3, channel 2 is
+`0x400 | 0x20 | 0x3 = 0x423`. The descriptions go on `0x700 | node id`, the lowest priority. The node sends them by
+itself, quickly at first (one piece every 20 ms for two rounds) and then slowly (every 100 ms), and only when no data is
+due, so a description never delays your data. If you send so much that data is due in every millisecond, no description
+fits in, and the vehicle cannot name your channels: the simulator tells you. The wire format is in
+`common/Inc/can_channels.h`. `./node sim <app> --can-log FILE` writes every frame to a file, one per line:
+`time_ms id_hex data_hex`.
+
+### What happens on the vehicle
+
+The vehicle ECU listens to all nodes. It collects the descriptions, learns each channel by node and name, and keeps the
+latest values. The channel then appears in the dashboard's Sensors view, and the SD recorder writes its values. You change
+nothing there. Data that arrives before its description is kept raw until the description is known.
+
+### Listening to other nodes
+
+```c
+node_can_listen(1, 0);                              /* in user_setup(): node 1, its channel 0. At most 8 */
+
+void user_on_can(const struct node_can_msg *msg)    /* msg->from_node, msg->channel, msg->data */
+{
+    speed_kmh = node_get(wheel_fields, 2, msg->data, 0);   /* the value in field 0, in physical units */
+}
+```
+
+`node_get(fields, count, data, index)` reads value number `index` with the same table the sender used. So put the table
+(and the channel number) in a header that both apps include: then the two can never disagree. `examples/03_wheel_speed`
+and `examples/05_two_nodes` do this with `wheel_channel.h`. `node_get_f32`, `node_get_i32` and `node_get_i16` read the
+raw bytes without a table. You cannot listen to your own node id, and messages you did not ask for are never delivered.
 
 ## Pins
 
@@ -357,6 +449,9 @@ prints what you use. Roughly:
 - The app thread stack: 3 KB. Inside, `user_setup()`, `user_loop()`, `user_on_can()` and everything they call must fit.
 - Each background task: 2 KB of stack. The memory is only there if an app starts a task.
 - The UART buffer: 512 bytes.
+- Channels: about 1.4 KB of RAM for 32 of them (12 bytes to register one, 16 for its latest value, descriptions are
+  made on the fly and never stored). Flash: about 2 KB more than without channels, and about 7 KB more in an app that
+  sends (floating point and the checks).
 - The two ready drivers with their tasks and buffers add about 5 KB of RAM and 18 KB of flash.
 
 A stack overflow resets the node and the log says so, with the name of the thread or task. Make big local arrays
@@ -407,9 +502,12 @@ this: it stays on `node_api.h`, so the simulator can run it.
 | `APP_DRIVERS: there is no driver` / `unknown driver` | A typo in `app.cmake`. The message lists the drivers there are. |
 | `node_sleep_ms() while holding node_lock()` | Unlock before you sleep (see Background tasks). |
 | `task NAME never called node_sleep_ms()` (sim) | A task loops without sleeping. Sleep in it, or wait with `node_pin_wait()`. |
-| `CAN send: channel 6 does not exist` | Channels are 0 to 5. |
+| `node_channel N: ...` | The channel was refused. The line says why: too many bytes, a name that is too long or used twice, a table on the stack. Fix it and run again. |
+| `node_send(N): ... is not registered` | `node_channel(N, ...)` did not run or was refused. Call it in `user_setup()` and read the lines before this one. |
+| `node_send(N): 3 values given but ... has 2 fields` | One value per row of the table, no more, no less. |
 | `ignored: the app never called node_can_listen` (sim) | Call `node_can_listen()` in `user_setup()`. |
-| Messages missing on the receiver | Same layout on both sides? A value sent faster than every 10 ms is replaced. |
+| Messages missing on the receiver | Same table on both sides (use a shared header)? A value sent faster than every 10 ms is replaced. |
 | LED shows 3 blinks | Safe mode or stuck app: read `./node log`. |
-| No frames seen at all | The ECU ignores app channels for now: use another node or a USB-CAN adapter. |
+| Channel shows on the vehicle without names | The descriptions did not get through: you send too much (see the simulator's hint), or the node just started. They repeat by themselves. |
+| No frames seen at all | Did `node_channel()` succeed (check the log), and does `node_send()` run? `./node sim <app> --can-log FILE` shows the frames. |
 | Build error in your code | Fix the first message. Missing declarations and wrong pointer types are errors on purpose. |

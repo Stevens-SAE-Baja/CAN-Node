@@ -1,8 +1,8 @@
 /*
- * The app API (harness/Inc/node_api.h) on the board: the app thread, log buffer, LED, CAN channels, background tasks.
+ * The app API (harness/Inc/node_api.h) on the board: the app thread, log buffer, LED, CAN receive, background tasks.
  * Header pins, the pulse counter and SPI are in node_pins.c, I2C and the UART in node_bus.c. node_common.c (shared
- * with the PC simulator) supplies node_log and the CAN pack / unpack helpers on top of node_port_log_line() and
- * node_port_can_send() below.
+ * with the PC simulator) supplies node_log and the channel registry on top of the node_port_*() functions below;
+ * node_sched.c chooses the frames the CAN thread sends.
  *
  * The app thread runs at priority 20, below every base thread (wdg 12 is the next one up), so slow or stuck app code
  * cannot stop CAN, the firmware update or the watchdog. App tasks run at 21, below the app thread.
@@ -161,19 +161,18 @@ void node_sleep_ms(uint32_t ms)
 /* ISR: a message the app listens for. Only the exact 8 byte frames of the app channels are of interest. */
 void node_board_can_rx_isr(uint32_t id, uint32_t dlc, const uint8_t *d)
 {
-    uint32_t type = can_data_type(id);
     uint32_t head = rx_head;
     uint32_t next = (head + 1U) % RX_RING_LEN;
 
-    if (dlc != 8U || type < CAN_DATA_USER_FIRST || type > CAN_DATA_USER_LAST) {
+    if (dlc != 8U || !can_ch_is_data(id)) {
         return;
     }
     if (next == rx_tail) {
         rx_drops++;
         return;
     }
-    rx_ring[head].from_node = (uint8_t)can_data_node(id);
-    rx_ring[head].channel = (uint8_t)(type - CAN_DATA_USER_FIRST);
+    rx_ring[head].from_node = (uint8_t)can_ch_id_node(id);
+    rx_ring[head].channel = (uint8_t)can_ch_id_channel(id);
     for (uint32_t i = 0; i < 8U; i++) {
         rx_ring[head].data[i] = d[i];
     }
@@ -363,28 +362,72 @@ bool node_led_owned(bool *on)
 
 /* ---- CAN ---- */
 
-void node_port_can_send(uint32_t channel, const uint8_t data[8], char layout)
+void node_port_can_send(uint32_t channel, const uint8_t data[8])
 {
-    (void)layout;
-    can_if_put(CAN_DATA_USER_FIRST + channel, data);
+    node_sched_put_channel(channel, data);
+}
+
+void node_port_channel_added(uint32_t channel)
+{
+    (void)channel;                              /* the CAN thread sees the new registration by itself */
 }
 
 void node_port_telemetry_send(uint32_t type, const uint8_t data[8])
 {
-    can_if_put(type, data);
+    node_sched_put_telemetry(type, data);
+}
+
+uint32_t node_port_lock(void)
+{
+    uint32_t primask = __get_PRIMASK();
+
+    __disable_irq();
+    return primask;
+}
+
+void node_port_unlock(uint32_t primask)
+{
+    if (primask == 0U) {
+        __enable_irq();
+    }
+}
+
+extern char _sdata[], _ebss[];                  /* linker script: the static data of the image (.data and .bss) */
+
+/* Flash (the image) or static data, and not inside the stack of the calling thread. Stacks of the base threads are
+ * static arrays too, but a table cannot be in those: only the calling thread's own stack is a realistic mistake. */
+bool node_port_is_static(const void *p, size_t len)
+{
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t e = a + len;
+    const TX_THREAD *me = tx_thread_identify();
+
+    if (e < a) {
+        return false;
+    }
+    if (a >= FLASH_BASE && e <= FLASH_BASE + 0x10000U) {
+        return true;
+    }
+    if (a < (uintptr_t)_sdata || e > (uintptr_t)_ebss) {
+        return false;
+    }
+    if (me != NULL && a <= (uintptr_t)me->tx_thread_stack_end && e > (uintptr_t)me->tx_thread_stack_start) {
+        return false;
+    }
+    return true;
 }
 
 bool node_can_listen(uint32_t from_node, uint32_t channel)
 {
-    if (from_node > CAN_NODE_ID_MAX || channel >= NODE_CAN_CHANNELS) {
-        node_log("node_can_listen: node must be 0..15 and channel 0..5");
+    if (from_node > CAN_NODE_ID_MAX || channel >= NODE_CHANNELS) {
+        node_log("node_can_listen: the node must be 0..15 and the channel 0..31");
         return false;
     }
     if (from_node == CAN_NODE_ID) {
         node_log("node_can_listen: node %u is this node: you cannot listen to yourself", (unsigned)from_node);
         return false;
     }
-    if (!can_if_listen_add(can_data_id(CAN_DATA_USER_FIRST + channel, from_node))) {
+    if (!can_if_listen_add(can_ch_data_id(channel, from_node))) {
         node_log("node_can_listen: at most %u channels", (unsigned)NODE_CAN_LISTEN_MAX);
         return false;
     }

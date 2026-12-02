@@ -4,7 +4,8 @@ node: write, simulate, build, flash and watch apps for the CAN node. Start with 
 
   ./node list                          the apps and the ready-made drivers there are
   ./node new <name>                    start your own app from the template
-  ./node sim <app> [--seconds N]       run it on this PC with fake inputs (no board needed)
+  ./node sim <app> [--seconds N] [--can-log FILE]
+                                       run it on this PC with fake inputs (no board needed)
   ./node build <app>                   build the firmware for the board
   ./node flash <app> [--no-power]      build, then program the board through a Black Magic Probe
   ./node log [--once]                  show what the app logged (node_log) through the probe
@@ -35,6 +36,9 @@ DRIVERS = ROOT / "drivers"
 BUILD = ROOT / "build"
 CHECK_BUILD = ROOT / "build-check"
 TOOLS = ROOT / "tools"
+# What the board and the simulator share: log and channel registry, the frame scheduler, the channel coding.
+SHARED_SOURCES = [HARNESS / "Src" / "node_common.c", HARNESS / "Src" / "node_sched.c",
+                  ROOT / "common" / "Src" / "can_channels.c"]
 
 FLASH_KB, RAM_KB = 64, 32               # what an app may use (the other half of flash holds the update)
 SUBMODULES = ["cmsis_core", "cmsis_device_h5", "stm32h5xx_hal_driver", "threadx"]   # the four submodules in .gitmodules
@@ -195,7 +199,7 @@ def build_sim(app, cfg):
            f'-DAPP_DRIVERS_TEXT="{" ".join(cfg["APP_DRIVERS"]) or "none"}"',
            "-I", HARNESS / "Inc", "-I", ROOT / "common" / "Inc", "-I", HARNESS / "sim", "-I", APPS / app,
            *[c for d in cfg["APP_DRIVERS"] for c in ("-I", DRIVERS / d)],
-           *sources, HARNESS / "sim" / "sim.c", HARNESS / "Src" / "node_common.c", "-lm", "-o", exe]
+           *sources, HARNESS / "sim" / "sim.c", *SHARED_SOURCES, "-lm", "-o", exe]
     r = run(cmd)
     if r.returncode != 0:
         print(r.stdout, file=sys.stderr, end="")
@@ -212,8 +216,9 @@ def cmd_sim(args):
     if warnings:
         print(warnings, end="")
     sys.stdout.flush()
+    extra = ["--can-log", args.can_log] if args.can_log else []
     try:
-        sys.exit(subprocess.run([str(exe), "--seconds", str(args.seconds)]).returncode)
+        sys.exit(subprocess.run([str(exe), "--seconds", str(args.seconds), *extra]).returncode)
     except KeyboardInterrupt:
         sys.exit(130)
 
@@ -502,7 +507,7 @@ def check_sim_tasks(fail):
     r = run(["gcc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-fsanitize=address,undefined", "-pthread",
              "-DCAN_NODE_ID=0", "-DAPP_LOOP_MS=10", "-I", HARNESS / "Inc", "-I", ROOT / "common" / "Inc",
              "-I", HARNESS / "sim", HARNESS / "sim" / "test_tasks.c", HARNESS / "sim" / "sim.c",
-             HARNESS / "Src" / "node_common.c", "-lm", "-o", exe])
+             *SHARED_SOURCES, "-lm", "-o", exe])
     if r.returncode != 0 or r.stdout.strip():
         fail("test_tasks (build)", r.stdout)
         return
@@ -516,6 +521,51 @@ def check_sim_tasks(fail):
         fail("test_tasks", out)
     else:
         print("ok    sim tasks and node_lock behave")
+
+
+def check_sched(fail):
+    """node_sched.c with 32 channels: telemetry before data, round robin among the due channels, the DESC pacing."""
+    exe = BUILD / "sim" / "test_sched"
+    r = run(["gcc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-fsanitize=address,undefined", "-DCAN_NODE_ID=3",
+             "-I", HARNESS / "Inc", "-I", ROOT / "common" / "Inc", HARNESS / "sim" / "test_sched.c",
+             HARNESS / "Src" / "node_sched.c", HARNESS / "Src" / "node_common.c",
+             ROOT / "common" / "Src" / "can_channels.c", "-lm", "-o", exe])
+    if r.returncode != 0 or r.stdout.strip():
+        fail("test_sched (build)", r.stdout)
+        return
+    r = run([exe])
+    if r.returncode != 0:
+        fail("test_sched", r.stdout)
+    else:
+        print("ok    test_sched: telemetry first, fair round robin, DESC pacing and restart (32 channels)")
+
+
+def check_can_log(fail):
+    """The starter's channel end to end in the simulator: registration line, decoded frames, the --can-log file, and the
+    simulator's own receiver rebuilding the description from the DESC frames."""
+    exe, _ = build_sim("starter", read_settings("starter"))
+    log = BUILD / "sim" / "starter.can"
+    r = run([exe, "--seconds", "3", "--can-log", log])
+    text = log.read_text() if log.is_file() else ""
+    rows = [line.split() for line in text.splitlines()]
+    ok = r.returncode == 0 and rows and all(re.fullmatch(r"\d+ [0-9a-f]{3} [0-9a-f]{16}", " ".join(x)) for x in rows)
+    ok = ok and 'channel 0 "counter": count (u32), 4 bytes, DATA id 0x400' in r.stdout
+    ok = ok and "ch0 counter  count 2" in r.stdout and "rebuilt 1 of 1 channels" in r.stdout
+    ok = ok and sum(1 for x in rows if x[1] == "400") == 2 and any(x[1] == "700" for x in rows)
+    ok = ok and any(x[1] == "200" and x[2][8:10] == "04" for x in rows)       # the heartbeat says CAN_CAP_USER
+    if not ok:
+        fail("starter (sim channel output or --can-log)", r.stdout[-1500:] + text[:400])
+    else:
+        print("ok    starter: channel registered, frames decoded, --can-log written, descriptions rebuilt by the receiver")
+
+
+def check_coding(fail):
+    """common/test: the shared channel coding (can_channels.c), the same test the ECU repo runs."""
+    r = run(["sh", ROOT / "common" / "test" / "run.sh"])
+    if r.returncode != 0:
+        fail("common/test (can_channels.c)", r.stdout)
+    else:
+        print(f"ok    {r.stdout.strip().splitlines()[-1]}")
 
 
 def check_telemetry(fail):
@@ -567,7 +617,8 @@ def cmd_check(_args):
     out_dir.mkdir(parents=True, exist_ok=True)
     exe = out_dir / "test_common"
     r = run(["gcc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-fsanitize=address,undefined", "-I", HARNESS / "Inc", "-I", ROOT / "common" / "Inc",
-             HARNESS / "sim" / "test_common.c", HARNESS / "Src" / "node_common.c", "-lm", "-o", exe])
+             HARNESS / "sim" / "test_common.c", HARNESS / "Src" / "node_common.c",
+             ROOT / "common" / "Src" / "can_channels.c", "-lm", "-o", exe])
     if r.returncode != 0 or r.stdout.strip():
         fail("test_common (build)", r.stdout)
     else:
@@ -577,6 +628,9 @@ def cmd_check(_args):
         else:
             print(f"ok    {r.stdout.strip()}")
 
+    check_coding(fail)
+    check_sched(fail)
+    check_can_log(fail)
     check_sim_tasks(fail)
     for app in all_apps():
         cfg = read_settings(app)
@@ -615,6 +669,8 @@ def main():
     p = sub.add_parser("sim", help="run an app on this PC")
     p.add_argument("app")
     p.add_argument("--seconds", type=float, default=5.0, help="simulated seconds to run (default 5)")
+    p.add_argument("--can-log", metavar="FILE",
+                   help="write every CAN frame to FILE, one per line: time_ms id_hex data_hex")
     p.set_defaults(func=cmd_sim)
     p = sub.add_parser("build", help="build the firmware for an app")
     p.add_argument("app")

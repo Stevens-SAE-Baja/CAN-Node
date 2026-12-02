@@ -89,6 +89,8 @@ stm32h5_threadx_firmware(can_node
         Core/Src/ota_port.c
         Core/Src/wdg.c
         harness/Src/node_common.c
+        harness/Src/node_sched.c
+        common/Src/can_channels.c
         harness/Src/node_board.c
         harness/Src/node_pins.c
         harness/Src/node_bus.c

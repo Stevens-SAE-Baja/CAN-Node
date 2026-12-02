@@ -4,12 +4,17 @@
  *
  * The pull-up holds the pin high; pressing the button pulls it low. Contacts bounce for a few ms, so a new
  * level counts only after it stayed the same for DEBOUNCE_MS. Sends the state on every change and once a second.
+ * Channel 0 "button": pressed = 1 or 0.
  */
 #include "node_api.h"
 
 #define BUTTON_PIN  PIN_CS2
 #define DEBOUNCE_MS 20U
 #define REPEAT_MS   1000U
+
+static const struct node_field button_fields[] = {
+    { "pressed", "", NODE_U8, 0 },
+};
 
 static bool raw_pressed;                /* what the pin says right now */
 static bool pressed;                    /* the debounced state */
@@ -23,13 +28,14 @@ static bool read_button_pressed(void)
 
 static void send_state(uint32_t now_ms)
 {
-    node_can_send_i32(0, pressed ? 1 : 0, 0);       /* channel 0: a = 1 pressed, 0 released */
+    node_send(0, pressed ? 1 : 0);                  /* 1 pressed, 0 released */
     node_led(pressed);
     last_send_ms = now_ms;
 }
 
 void user_setup(void)
 {
+    node_channel(0, "button", button_fields, 1);
     node_pin_mode(BUTTON_PIN, NODE_INPUT_PULLUP);
 }
 

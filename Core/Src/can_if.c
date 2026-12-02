@@ -7,15 +7,14 @@
  * else is rejected.
  * PA11 = FDCAN1_RX, PA12 = FDCAN1_TX (AF9) to a TCAN332 transceiver (no standby pin).
  *
- * Everything the node sends (heartbeat, telemetry, app channels, see common/Inc/can_proto.h) goes through one slot
- * per CAN_DATA_* type holding the latest value: a newer value replaces one that has not gone out yet. The can
- * thread puts the heartbeat there; the app thread puts telemetry (node_telemetry_send, type 1..9) and app channels
- * (node_can_send_*, type 0xA..0xF) with can_if_put(). Each 1 ms loop pass the can thread queues the lowest due slot
- * (HB, then telemetry, then app channels) while the TX FIFO has a free element, so a group of 4 frames never
- * overflows the 3 element FIFO. A slot is due again TELEMETRY_MIN_GAP_MS (telemetry) or NODE_CAN_MIN_GAP_MS (app
- * channel) after its last frame. A full FIFO drops the frame (data_tx_fail). What is sent and when is decided by the
- * app (apps/telemetry_node does it for GPS and IMU); the heartbeat claims CAN_CAP_GPS / CAN_CAP_IMU only after the
- * first frame of that group went out.
+ * Everything the node sends (heartbeat, telemetry, app channel data and descriptions, see common/Inc/can_proto.h and
+ * can_channels.h) is chosen by harness/Src/node_sched.c, which the simulator runs too: a slot per telemetry type and
+ * per channel holds the latest value, and each 1 ms loop pass the can thread asks node_sched_next() for the next frame
+ * while the 3 element TX FIFO has room (telemetry first, then channel data round robin, then, only when nothing else
+ * is due, the next piece of a channel description). The can thread puts the heartbeat; the app thread puts telemetry
+ * (node_telemetry_send) and channel values (node_send). A full FIFO drops the frame (data_tx_fail). What is sent and
+ * when is decided by the app (apps/telemetry_node does it for GPS and IMU); the heartbeat claims CAN_CAP_GPS /
+ * CAN_CAP_IMU only after the first frame of that group went out, and CAN_CAP_USER once a channel is registered.
  */
 #include "can_if.h"
 #include "ota_port.h"
@@ -23,6 +22,7 @@
 #include "tx_api.h"
 #include "node_api.h"
 #include "node_board.h"
+#include "node_port.h"
 
 #ifndef CAN_NODE_ID
 #define CAN_NODE_ID             0U      /* set by CMake NODE_ID */
@@ -36,24 +36,14 @@
 #define CAN_RX_IRQ_PRIORITY     6U
 #define LISTEN_FILTERS          (NODE_CAN_LISTEN_MAX / 2U)      /* dual filters, after the OTA one at index 0 */
 
-#define TELEMETRY_MIN_GAP_MS    5U
-#define SLOTS                   (CAN_DATA_USER_LAST + 1U)
-
 #define MS_TO_TICKS(ms)  ((ULONG)(((ms) * TX_TIMER_TICKS_PER_SECOND) / 1000UL))
 
 volatile struct can_node_status g_can_node = { .magic = CAN_NODE_STATUS_MAGIC };
 
 static FDCAN_HandleTypeDef hfdcan;
 
-/* sending: the latest value of each type; the can thread sends it when due (written from the app thread too) */
-static struct {
-    uint8_t  data[8];
-    uint8_t  dirty;                         /* written and not sent yet */
-    uint8_t  sent_once;
-    uint32_t last_ms;                       /* when it was last sent */
-} slot[SLOTS];
 static uint8_t data_hb_seq;
-static uint8_t data_caps = CAN_CAP_USER;    /* the heartbeat's capabilities, grows as groups are sent */
+static uint8_t data_caps;                   /* the heartbeat's GPS / IMU capabilities, grow as groups are sent */
 
 /* node_can_listen() table: grows only, so filters that are not used yet stay zero = disabled */
 static volatile uint32_t listen_id[NODE_CAN_LISTEN_MAX];
@@ -216,40 +206,30 @@ static void listen_apply(void)
     listen_applied = n;
 }
 
- /* ---- sending ---- */
-
-/* Any thread: the latest value for a type; it goes out when due. */
-void can_if_put(uint32_t type, const uint8_t d[8])
-{
-    TX_INTERRUPT_SAVE_AREA
-
-    if (type >= SLOTS) {
-        return;
-    }
-    TX_DISABLE
-    for (uint32_t i = 0; i < 8U; i++) {
-        slot[type].data[i] = d[i];
-    }
-    slot[type].dirty = 1;
-    TX_RESTORE
-}
+/* ---- sending ---- */
 
 static void hb_put(void)
 {
     uint8_t d[8] = {0};
 
     can_proto_put_u32le(&d[0], uptime_ms());
-    d[4] = data_caps;
+    d[4] = (uint8_t)(data_caps | ((node_channels_registered() != 0U) ? CAN_CAP_USER : 0U));
     d[5] = CAN_DATA_PROTO_VER;
     d[6] = data_hb_seq++;
-    can_if_put(CAN_DATA_HB, d);
+    node_sched_put_telemetry(CAN_DATA_HB, d);
 }
 
 /* Count what went out, and remember which groups this node really sends. */
-static void sent_ok(uint32_t type)
+static void sent_ok(const struct node_frame *f)
 {
-    if (type >= CAN_DATA_USER_FIRST) {
+    uint32_t type = f->index;
+
+    if (f->kind == NODE_FRAME_DATA) {
         g_can_node.app_tx++;
+        return;
+    }
+    if (f->kind == NODE_FRAME_DESC) {
+        g_can_node.desc_tx++;
         return;
     }
     g_can_node.data_tx++;
@@ -267,39 +247,18 @@ static void sent_ok(uint32_t type)
     }
 }
 
-/* Queue the lowest due slot if the TX FIFO has room. */
+/* Queue the next due frame if the TX FIFO has room. */
 static void data_send_one(void)
 {
-    uint8_t d[8];
-    uint32_t now = uptime_ms();
+    struct node_frame f;
 
-    if (HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan) == 0U) {
+    if (HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan) == 0U || !node_sched_next(uptime_ms(), &f)) {
         return;
     }
-    for (uint32_t type = 0; type < SLOTS; type++) {
-        uint32_t gap = (type < CAN_DATA_USER_FIRST) ? TELEMETRY_MIN_GAP_MS : NODE_CAN_MIN_GAP_MS;
-        TX_INTERRUPT_SAVE_AREA
-        int due;
-
-        TX_DISABLE
-        due = slot[type].dirty && (!slot[type].sent_once || (now - slot[type].last_ms) >= gap);
-        if (due) {
-            for (uint32_t i = 0; i < 8U; i++) {
-                d[i] = slot[type].data[i];
-            }
-            slot[type].dirty = 0;
-        }
-        TX_RESTORE
-        if (due) {
-            slot[type].sent_once = 1;
-            slot[type].last_ms = now;
-            if (tx_queue(can_data_id(type, CAN_NODE_ID), d) == 0) {
-                sent_ok(type);
-            } else {
-                g_can_node.data_tx_fail++;
-            }
-            return;
-        }
+    if (tx_queue(f.id, f.data) == 0) {
+        sent_ok(&f);
+    } else {
+        g_can_node.data_tx_fail++;
     }
 }
 

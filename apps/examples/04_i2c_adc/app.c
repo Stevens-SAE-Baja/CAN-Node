@@ -4,7 +4,7 @@
  * The node has no analog inputs. Wiring (J5: 1 3V3, 2 SDA, 3 SCL, 4 GND), ADS1115 powered from 3.3 V, ADDR to GND:
  *     sensor out --[10k]--+--[20k]-- GND        The ADC must never see more than 3.3 V, and the sensor
  *                         +-- AIN0              gives up to 4.5 V. The divider makes that 3.0 V.
- * Channel 0: a = pressure in bar, b = sensor voltage in V.
+ * Channel 0 "brake": pressure in bar and the sensor voltage in V.
  */
 #include "node_api.h"
 
@@ -20,6 +20,11 @@
 #define DIVIDER_RATIO      (20.0f / (10.0f + 20.0f))
 #define SENSOR_ZERO_V      0.5f
 #define SENSOR_BAR_PER_V   (100.0f / 4.0f)
+
+static const struct node_field brake_fields[] = {
+    { "pressure", "bar", NODE_F32, 0 },
+    { "voltage",  "V",   NODE_F32, 0 },
+};
 
 static bool ads_read_volts(float *volts)
 {
@@ -45,6 +50,7 @@ static bool ads_read_volts(float *volts)
 
 void user_setup(void)
 {
+    node_channel(0, "brake", brake_fields, 2);
     node_i2c_begin(100000);
 }
 
@@ -54,6 +60,6 @@ void user_loop(void)
 
     if (ads_read_volts(&adc_v)) {
         float sensor_v = adc_v / DIVIDER_RATIO;
-        node_can_send_f32(0, (sensor_v - SENSOR_ZERO_V) * SENSOR_BAR_PER_V, sensor_v);
+        node_send(0, (sensor_v - SENSOR_ZERO_V) * SENSOR_BAR_PER_V, sensor_v);
     }
 }

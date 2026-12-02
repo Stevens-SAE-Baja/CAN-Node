@@ -39,7 +39,7 @@ void sim_uart_tx(const uint8_t *data, size_t len);
 /* Called once per simulated millisecond. Use it to script events, for example call sim_can_inject() at ms == 3000. */
 void sim_every_ms(uint32_t ms);
 
-/* Pretend another node sent this message. It is delivered to user_on_can() only if the app listens to it. */
+/* Pretend another node sent this message (channel 0..31). It is delivered to user_on_can() only if the app listens to it. */
 void sim_can_inject(uint8_t from_node, uint8_t channel, const uint8_t data[8]);
 
 /* The mode the app gave a pin with node_pin_mode() (NODE_INPUT until it does). */

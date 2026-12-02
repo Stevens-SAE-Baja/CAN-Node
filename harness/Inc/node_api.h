@@ -24,8 +24,8 @@
 
 struct node_can_msg {
     uint8_t from_node;          /* id of the node that sent it, 0..15 */
-    uint8_t channel;            /* its channel, 0..5 */
-    uint8_t data[8];            /* read it with the node_get_*() functions below */
+    uint8_t channel;            /* its channel, 0..31 */
+    uint8_t data[8];            /* read it with node_get() below (or node_get_f32() and friends) */
 };
 
 void user_setup(void);
@@ -48,29 +48,70 @@ void node_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void node_led(bool on);                 /* take over the LED and switch it */
 void node_led_auto(void);               /* give it back to the base firmware ("running" pattern) */
 
-/* ---- CAN: send to the bus ---- */
+/* ---- CAN: send your data to the vehicle ---- */
 
 /*
- * Your app owns 6 channels (0..5). Each channel is one 8-byte CAN message with ID 0x200 | (10 + channel) << 4 | node id
- * (node 3, channel 0 = 0x2A3). Pick one layout per channel and write it down: the receiver must unpack the same one.
+ * A channel is one named group of 1 to 8 values (fields) that you send together, for example "wheel" with the fields
+ * speed (km/h) and pulses (Hz). You describe it once with node_channel(), then send values with node_send(). The
+ * vehicle ECU learns the description from the bus by itself: the channel shows up in the dashboard's Sensors view and
+ * is recorded on the SD card, without any change anywhere else. Read GUIDE.md, "Channels".
  *
- * Each channel sends at most once every NODE_CAN_MIN_GAP_MS. If you send faster, only the newest value goes out.
+ * Rules, all checked: channel number 0..31 (unique on your node), channel name 1..15 characters and field name 1..11
+ * characters (unique), unit 0..7 characters, printable ASCII without " and \. All fields of a channel together fit in
+ * 8 bytes. A mistake is refused (false) and the reason is in the log.
+ *
+ * The field table and every string in it (the channel name, field names and units) are NOT copied: the node keeps the
+ * pointers. So the table must be "static const" and the names string literals. A table or name on the stack is
+ * refused. node_channel() is normally called in user_setup() but may be called later. Calling it again for the same
+ * channel with the same content is fine, with different content it is refused.
+ *
+ * Each channel goes out at most once every NODE_CAN_MIN_GAP_MS; if you send faster, only the newest value is sent.
  */
-#define NODE_CAN_CHANNELS      6U
+enum node_type {                /* what a field is on the wire */
+    NODE_F32,                   /* 4 bytes, float */
+    NODE_I32,                   /* 4 bytes, -2147483648 .. 2147483647 */
+    NODE_U32,                   /* 4 bytes, 0 .. 4294967295 */
+    NODE_I16,                   /* 2 bytes, -32768 .. 32767 */
+    NODE_U16,                   /* 2 bytes, 0 .. 65535 */
+    NODE_I8,                    /* 1 byte, -128 .. 127 */
+    NODE_U8                     /* 1 byte, 0 .. 255 */
+};
+
+/* One value of a channel. You send the physical value; the wire carries round(value / scale) in the integer types.
+ * scale 0 means 1. Example: { "speed", "km/h", NODE_I16, 0.01f } sends -327.68 .. 327.67 km/h in 2 bytes. */
+struct node_field {
+    const char *name;           /* 1..11 characters, unique in the channel */
+    const char *unit;           /* 0..7 characters, "" for none */
+    enum node_type type;
+    float scale;                /* physical = raw * scale; 0 = 1 */
+};
+
+#define NODE_CHANNELS          32U
 #define NODE_CAN_MIN_GAP_MS    10U
 
-bool node_can_send_f32(uint32_t channel, float a, float b);                             /* 2 floats */
-bool node_can_send_i32(uint32_t channel, int32_t a, int32_t b);                         /* 2 x 32-bit integers */
-bool node_can_send_i16(uint32_t channel, int16_t a, int16_t b, int16_t c, int16_t d);   /* 4 x 16-bit integers */
-bool node_can_send_bytes(uint32_t channel, const void *data, size_t len);               /* 0..8 bytes, rest is 0 */
+bool node_channel(uint32_t channel, const char *name, const struct node_field *fields, size_t count);
+
+/* node_send(channel, value, value, ...): one value per field, in the order of the table. Any number type. Integer
+ * fields are rounded and limited to their range. */
+#define node_send(channel, ...) \
+    node_send_values((channel), (const double[]){ __VA_ARGS__ }, \
+                     sizeof((const double[]){ __VA_ARGS__ }) / sizeof(double))
+bool node_send_values(uint32_t channel, const double *values, size_t count);
 
 /* ---- CAN: receive from other nodes ---- */
 
 /* Ask for one channel of another node; user_on_can() is then called for each message. At most NODE_CAN_LISTEN_MAX. */
 #define NODE_CAN_LISTEN_MAX    8U
-bool node_can_listen(uint32_t from_node, uint32_t channel);
+bool node_can_listen(uint32_t from_node, uint32_t channel);          /* from_node 0..15, channel 0..31 */
 
-/* Unpack msg->data. index counts values, not bytes: f32 and i32 have 0..1, i16 has 0..3. A bad index gives 0. */
+/*
+ * Value number `index` of a message, in physical units (raw * scale). `fields` is the table the sender registered with:
+ * put it in a header that both apps include, then both sides always agree. A bad index or a NULL gives 0.
+ */
+double node_get(const struct node_field *fields, size_t count, const uint8_t data[8], size_t index);
+
+/* Raw access without a table. index counts values, not bytes: f32 and i32 have 0..1, i16 has 0..3. A bad index
+ * gives 0. */
 float   node_get_f32(const uint8_t data[8], uint32_t index);
 int32_t node_get_i32(const uint8_t data[8], uint32_t index);
 int16_t node_get_i16(const uint8_t data[8], uint32_t index);

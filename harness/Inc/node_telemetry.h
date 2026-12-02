@@ -1,6 +1,7 @@
 /*
  * The GPS and IMU frames of the vehicle's CAN protocol (common/Inc/can_proto.h, types 1..9). Only for apps that
- * send them, like apps/telemetry_node: other apps use the six channels of node_api.h. Not part of the beginner API.
+ * send them, like apps/telemetry_node: other apps use the channels of node_api.h (node_channel, node_send). Not part
+ * of the beginner API.
  */
 #ifndef NODE_TELEMETRY_H
 #define NODE_TELEMETRY_H

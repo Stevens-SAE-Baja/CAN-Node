@@ -4,12 +4,19 @@
  */
 #include "node_api.h"
 
+/* Describe each channel once: a name and, per value, a name, a unit and a type. The vehicle then shows and records
+ * it by itself. The table must be "static const" and the names literals: the node keeps pointers to them. */
+static const struct node_field counter_fields[] = {
+    { "count", "", NODE_U32, 0 },       /* name, unit, type, scale (0 = 1) */
+};
+
 static uint32_t counter;
 static uint32_t last_send_ms;
 
-/* Runs once at power-up. Set up pins, I2C and node_can_listen() here. */
+/* Runs once at power-up. Set up pins, I2C, node_channel() and node_can_listen() here. */
 void user_setup(void)
 {
+    node_channel(0, "counter", counter_fields, 1);      /* channel 0 (0..31), its name, the table, how many fields */
     node_log("hello from node %u", (unsigned)node_id());
 }
 
@@ -19,7 +26,7 @@ void user_loop(void)
     if (node_millis() - last_send_ms >= 1000U) {
         last_send_ms += 1000U;
         counter++;
-        node_can_send_i32(0, (int32_t)counter, 0);      /* channel 0: two 32-bit integers */
+        node_send(0, counter);                          /* channel 0: one value per field */
         node_log("sent counter %u", (unsigned)counter);
     }
 }

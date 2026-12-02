@@ -3,8 +3,9 @@
  * Classic CAN 2.0 at 500 kbit/s, 11-bit IDs, node -> ECU data only. Every node (0..15) is symmetric: the node id
  * is the low nibble of each data ID. FDCAN kernel clock = 25 MHz HSE: 25 MHz / 1 = 25 MHz tq, 50 tq per bit
  * (1 sync + 39 + 10), sample point 80 %.
- * Node data (heartbeat, GPS, IMU; IDs 0x200..0x2FF) is described in the "Node data" section; the firmware update
- * protocol (IDs 0x600..0x6FF, ECU -> node commands and node replies) in the "Over-the-air firmware update" section.
+ * ID ranges: 0x200..0x29F node data (heartbeat, GPS, IMU; "Node data" section; types 0xA..0xF reserved);
+ * 0x400..0x5FF app channel data and 0x700..0x70F app channel descriptions (can_channels.h, shared with this file);
+ * 0x600..0x6FF firmware update protocol (ECU -> node commands and node replies; "Over-the-air firmware update").
  * Defines and small static inline helpers only (no HAL include).
  */
 #ifndef CAN_PROTO_H
@@ -103,10 +104,8 @@ static inline int32_t can_proto_get_i32le(const uint8_t *p)
  * 1000 ms so the ECU sees the GPS state (fix age keeps growing, fix_valid stays what it last was). Frames of a
  * group may be spread over a few ms (TX FIFO depth); the ECU should treat a group as complete at TIME.
  *
- * User channels (types CAN_DATA_USER_FIRST 0xA .. CAN_DATA_USER_LAST 0xF = app channels 0..5): six types left to the
- * app running on the node. Always 8 bytes; the layout (floats, integers, bytes) is chosen by that app and is not
- * known to this protocol, so the receiver must unpack what the sender packed. A node with CAN_CAP_USER may send them.
- * Each channel is sent at most once per 10 ms.
+ * Types 0xA..0xF (IDs 0x2A0..0x2FF) are reserved and unused. The old "app channels 0..5" that used them are retired;
+ * app channels now live in their own ID ranges and are self-describing, see can_channels.h.
  */
 #define CAN_ID_DATA_BASE          0x200U
 #define CAN_ID_DATA_MASK          0x700U  /* (id & mask) == CAN_ID_DATA_BASE selects node data */
@@ -124,8 +123,7 @@ static inline int32_t can_proto_get_i32le(const uint8_t *p)
 #define CAN_DATA_IMU_GYRO         0x7U
 #define CAN_DATA_IMU_QUAT         0x8U
 #define CAN_DATA_IMU_STAT         0x9U
-#define CAN_DATA_USER_FIRST       0xAU    /* app channel 0; app channel c is type 0xA + c */
-#define CAN_DATA_USER_LAST        0xFU    /* app channel 5 */
+/* 0xA..0xF: reserved (retired app channels, do not use; nodes.c counts such frames as bad) */
 
 #define CAN_DATA_HB_MS            1000U
 #define CAN_DATA_GPS_MAX_GAP_MS   1000U   /* STAT + TIME are sent at least this often */
@@ -133,7 +131,7 @@ static inline int32_t can_proto_get_i32le(const uint8_t *p)
 
 #define CAN_CAP_GPS               0x01U   /* HB [4] capability bits; GPS, IMU: once the node has sent such a frame */
 #define CAN_CAP_IMU               0x02U
-#define CAN_CAP_USER              0x04U   /* node firmware can send app channels (types 0xA..0xF) */
+#define CAN_CAP_USER              0x04U   /* node may send app channels (can_channels.h) */
 
 #define CAN_IMU_STATE_ABSENT      0U      /* IMU_STAT [0] */
 #define CAN_IMU_STATE_INIT        1U

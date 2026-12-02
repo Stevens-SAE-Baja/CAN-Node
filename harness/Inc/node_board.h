@@ -53,8 +53,6 @@ void led_app_write(bool on);
 
 /* ---- can_if.c: frames to send and receive filters ---- */
 
-/* The latest value for a CAN_DATA_* type (1..9 telemetry, 0xA..0xF app channels), sent when due. */
-void can_if_put(uint32_t type, const uint8_t data[8]);
 bool can_if_listen_add(uint32_t id);                            /* an exact standard ID to receive; false = table full */
 
 /* FDCAN RX FIFO1 interrupt: one frame matching a node_can_listen() filter (dlc in bytes). */

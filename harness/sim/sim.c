@@ -46,6 +46,7 @@
 #define TASK_NAME_MAX       15U
 #define MAX_DEVICES         8U
 #define COUNTER_MAX_GAP_US  500000U
+#define STACK_NEAR_BYTES    (256U * 1024U)  /* a table this close to the caller's stack counts as being on it */
 
 static const char *const pin_names[NODE_PIN_COUNT] = {
     "PIN_SCK", "PIN_MISO", "PIN_MOSI", "PIN_CS0", "PIN_CS1", "PIN_CS2"
@@ -286,27 +287,28 @@ bool node_task_start(const char *name, void (*entry)(void))
 
 /* ---- CAN ---- */
 
-/* One slot per CAN type, like the board's can_if.c: 1..9 telemetry, 0xA..0xF the app's channels 0..5. */
-#define SLOTS               (CAN_DATA_USER_LAST + 1U)
-#define TELEMETRY_GAP_MS    5U
+/*
+ * The frames are chosen by harness/Src/node_sched.c, the code the board's CAN thread runs: telemetry, then channel
+ * data (round robin), then the pieces of the channel descriptions. At most one frame per simulated ms, like the board's
+ * 1 ms pass. Every frame goes to the bus statistics, to the optional --can-log file and to a receiver that rebuilds the
+ * descriptions from the DESC pieces, as the ECU does, and stops the simulation if they differ from what was registered.
+ */
+#define TELEMETRY_TYPES     10U
 
-struct slot {
-    bool     pending;                   /* a value waits for the gap to end */
-    bool     ever_sent;
-    uint32_t last_ms;
-    uint8_t  data[8];
-    char     layout;                    /* app channels: how the app packed it */
-    uint32_t frames;
-};
-
-static struct slot slots[SLOTS];
-static bool emitted_this_ms;
-static uint32_t emitted_ms;
-
-static const char *const telemetry_names[CAN_DATA_USER_FIRST] = {
+static const char *const telemetry_names[TELEMETRY_TYPES] = {
     "HB", "GPS_POS", "GPS_VEL", "GPS_STAT", "GPS_TIME", "IMU_ACCEL", "IMU_LINACC", "IMU_GYRO", "IMU_QUAT", "IMU_STAT"
 };
 static const char *const imu_states[4] = { "absent", "init", "running", "error" };
+static const char *const type_names[CAN_CH_TYPES] = { "f32", "i32", "u32", "i16", "u16", "i8", "u8" };
+
+static bool emitted_this_ms;
+static uint32_t emitted_ms;
+static uint32_t telemetry_frames[TELEMETRY_TYPES];
+static uint32_t channel_frames[NODE_CHANNELS];
+static uint32_t desc_frames;
+static uint8_t caps_sent;               /* CAN_CAP_GPS / CAN_CAP_IMU once such a frame went out, like the board */
+static uint8_t hb_seq;
+static FILE *can_log;                   /* --can-log FILE */
 
 static uint32_t get_u16(const uint8_t *d, uint32_t index)
 {
@@ -356,83 +358,228 @@ static void decode_telemetry(uint32_t type, const uint8_t *d, char *out, size_t 
     }
 }
 
-static void print_frame(uint32_t type)
+static void print_telemetry(const struct node_frame *f)
 {
-    const struct slot *sl = &slots[type];
     char vals[120];
     char hex[40];
-    char name[16];
-    const char *layout = "raw";
 
-    vals[0] = '\0';
-    if (type < CAN_DATA_USER_FIRST) {
-        snprintf(name, sizeof(name), "%s", telemetry_names[type]);
-        decode_telemetry(type, sl->data, vals, sizeof(vals));
-    } else {
-        snprintf(name, sizeof(name), "ch%u", (unsigned)(type - CAN_DATA_USER_FIRST));
-        if (sl->layout == 'f') {
-            layout = "f32";
-            snprintf(vals, sizeof(vals), "%.3f  %.3f", node_get_f32(sl->data, 0), node_get_f32(sl->data, 1));
-        } else if (sl->layout == 'i') {
-            layout = "i32";
-            snprintf(vals, sizeof(vals), "%d  %d", (int)node_get_i32(sl->data, 0), (int)node_get_i32(sl->data, 1));
-        } else if (sl->layout == 'h') {
-            layout = "i16";
-            snprintf(vals, sizeof(vals), "%d  %d  %d  %d", node_get_i16(sl->data, 0), node_get_i16(sl->data, 1),
-                     node_get_i16(sl->data, 2), node_get_i16(sl->data, 3));
+    decode_telemetry(f->index, f->data, vals, sizeof(vals));
+    for (size_t i = 0; i < 8U; i++) {
+        snprintf(&hex[i * 3U], sizeof(hex) - i * 3U, "%02X%s", f->data[i], (i < 7U) ? " " : "");
+    }
+    say("CAN", "id=0x%03X %-10s %s (%s)", (unsigned)f->id, telemetry_names[f->index], vals, hex);
+}
+
+/* How many decimals show a value of this field: as many as its scale needs (at most 6), 3 for floats. */
+static int decimals_of(const struct can_ch_field *fld)
+{
+    double scale = fabs((double)fld->scale);
+    int dec;
+
+    if (fld->type == CAN_CH_F32) {
+        return 3;
+    }
+    for (dec = 0; dec < 6; dec++) {
+        double x = scale * pow(10.0, dec);
+
+        if (x == 0.0 || fabs(x - round(x)) < 1e-4 * fmax(1.0, x)) {
+            break;
         }
     }
-    for (size_t i = 0; i < 8U; i++) {
-        snprintf(&hex[i * 3U], sizeof(hex) - i * 3U, "%02X%s", sl->data[i], (i < 7U) ? " " : "");
+    return dec;
+}
+
+/* "ch0 wheel  speed 6.100 km/h  pulses 21.180 Hz": the frame decoded with the registered description. */
+static void print_channel(const struct node_frame *f)
+{
+    struct can_ch_desc d;
+    char line[240];
+    size_t n;
+
+    if (!node_channel_desc(f->index, &d)) {
+        return;
     }
-    if (type < CAN_DATA_USER_FIRST) {
-        say("CAN", "id=0x%03X %-10s %s (%s)", (unsigned)can_data_id(type, CAN_NODE_ID), name, vals, hex);
-    } else {
-        say("CAN", "id=0x%03X %-3s  %s  %-24s (%s)", (unsigned)can_data_id(type, CAN_NODE_ID), name, layout, vals, hex);
+    n = (size_t)snprintf(line, sizeof(line), "ch%u %s", (unsigned)f->index, d.name);
+    for (uint32_t i = 0; i < d.fields && n < sizeof(line); i++) {
+        double v = can_ch_unpack(&d, f->data, i);
+
+        n += (size_t)snprintf(line + n, sizeof(line) - n, "  %s %.*f%s%s", d.field[i].name, decimals_of(&d.field[i]), v,
+                              (d.field[i].unit[0] != '\0') ? " " : "", d.field[i].unit);
+    }
+    say("CAN", "%s", line);
+}
+
+/* The simulator's own bus receiver, like the ECU's: it collects the pieces of each channel, decodes the finished
+ * description with can_channels.c and compares it with what the app registered. */
+struct rx_desc {
+    uint8_t  len;
+    uint64_t seen;
+    uint8_t  buf[CAN_CH_PIECES_MAX * CAN_CH_PIECE_BYTES];
+};
+static struct rx_desc rx_descs[NODE_CHANNELS];
+static uint32_t rx_complete_mask;       /* channels whose description the receiver has rebuilt and found equal */
+
+static void desc_mismatch(uint32_t channel, const char *what) __attribute__((noreturn));
+
+static void desc_mismatch(uint32_t channel, const char *what)
+{
+    say("SIM", "ERROR: the description of channel %u that goes over the bus differs from the one registered: %s",
+        (unsigned)channel, what);
+    fflush(stdout);
+    exit(3);
+}
+
+static void receive_desc(const uint8_t *d)
+{
+    uint32_t ch = d[0], k = d[1], total = d[2], np = can_ch_pieces(total);
+    struct can_ch_desc got, want;
+    struct rx_desc *r;
+
+    if (ch >= NODE_CHANNELS || np == 0U || k >= np) {
+        desc_mismatch(ch, "a DESC piece with a bad header");
+    }
+    r = &rx_descs[ch];
+    if (r->len != total) {
+        r->len = (uint8_t)total;
+        r->seen = 0;
+    }
+    memcpy(&r->buf[k * CAN_CH_PIECE_BYTES], d + 3, CAN_CH_PIECE_BYTES);
+    r->seen |= 1ULL << k;
+    if (r->seen != ((1ULL << np) - 1ULL)) {
+        return;
+    }
+    r->seen = 0;
+    if (!can_ch_decode(&got, r->buf, total)) {
+        desc_mismatch(ch, "the pieces do not decode (bad CRC or contents)");
+    }
+    if (!node_channel_desc(ch, &want)) {
+        desc_mismatch(ch, "the channel is not registered");
+    }
+    if (strcmp(got.name, want.name) != 0 || got.fields != want.fields) {
+        desc_mismatch(ch, "name or number of fields");
+    }
+    for (uint32_t i = 0; i < want.fields; i++) {
+        if (strcmp(got.field[i].name, want.field[i].name) != 0 || strcmp(got.field[i].unit, want.field[i].unit) != 0 ||
+            got.field[i].type != want.field[i].type || memcmp(&got.field[i].scale, &want.field[i].scale, 4U) != 0) {
+            desc_mismatch(ch, "a field name, unit, type or scale");
+        }
+    }
+    rx_complete_mask |= 1U << ch;
+}
+
+/* One frame goes onto the bus. */
+static void emit(const struct node_frame *f)
+{
+    if (can_log != NULL) {
+        fprintf(can_log, "%u %03x ", (unsigned)now_ms, (unsigned)f->id);
+        for (size_t i = 0; i < 8U; i++) {
+            fprintf(can_log, "%02x", f->data[i]);
+        }
+        fputc('\n', can_log);
+    }
+    switch (f->kind) {
+    case NODE_FRAME_TELEMETRY:
+        telemetry_frames[f->index]++;
+        if (f->index == CAN_DATA_HB) {
+            break;                      /* every second: not worth a line */
+        }
+        caps_sent |= (f->index <= CAN_DATA_GPS_TIME) ? CAN_CAP_GPS : CAN_CAP_IMU;
+        print_telemetry(f);
+        break;
+    case NODE_FRAME_DATA:
+        channel_frames[f->index]++;
+        print_channel(f);
+        break;
+    default:
+        desc_frames++;
+        receive_desc(f->data);
+        break;
     }
 }
 
-/* One pass of the CAN thread: at most one frame per ms, the lowest type first; a type waits for its gap. */
+/* One pass of the CAN thread: at most one frame per ms. */
 static void can_pass(void)
 {
+    struct node_frame f;
+
     if (emitted_this_ms && emitted_ms == now_ms) {
         return;
     }
-    for (uint32_t t = CAN_DATA_GPS_POS; t < SLOTS; t++) {
-        struct slot *sl = &slots[t];
-        uint32_t gap = (t < CAN_DATA_USER_FIRST) ? TELEMETRY_GAP_MS : NODE_CAN_MIN_GAP_MS;
-
-        if (sl->pending && (!sl->ever_sent || now_ms - sl->last_ms >= gap)) {
-            sl->pending = false;
-            sl->ever_sent = true;
-            sl->last_ms = now_ms;
-            sl->frames++;
-            print_frame(t);
-            emitted_this_ms = true;
-            emitted_ms = now_ms;
-            return;
-        }
+    if (node_sched_next(now_ms, &f)) {
+        emitted_this_ms = true;
+        emitted_ms = now_ms;
+        emit(&f);
     }
 }
 
-static void put_slot(uint32_t type, const uint8_t data[8], char layout)
+static void put_heartbeat(void)
 {
-    struct slot *sl = &slots[type];
+    uint8_t d[8] = {0};
 
-    memcpy(sl->data, data, 8);          /* newest value wins */
-    sl->layout = layout;
-    sl->pending = true;
-    can_pass();
+    can_proto_put_u32le(&d[0], now_ms);
+    d[4] = (uint8_t)(caps_sent | ((node_channels_registered() != 0U) ? CAN_CAP_USER : 0U));
+    d[5] = CAN_DATA_PROTO_VER;
+    d[6] = hb_seq++;
+    node_sched_put_telemetry(CAN_DATA_HB, d);
 }
 
-void node_port_can_send(uint32_t channel, const uint8_t data[8], char layout)
+void node_port_can_send(uint32_t channel, const uint8_t data[8])
 {
-    put_slot(CAN_DATA_USER_FIRST + channel, data, layout);
+    node_sched_put_channel(channel, data);
+    can_pass();
 }
 
 void node_port_telemetry_send(uint32_t type, const uint8_t data[8])
 {
-    put_slot(type, data, 'b');
+    node_sched_put_telemetry(type, data);
+    can_pass();
+}
+
+/* "wheel": speed (f32, km/h), pulses (f32, Hz), 8 bytes, DATA id 0x400" */
+void node_port_channel_added(uint32_t channel)
+{
+    struct can_ch_desc d;
+    char line[240];
+    size_t n;
+    uint32_t bytes = 0;
+
+    if (!node_channel_desc(channel, &d)) {
+        return;
+    }
+    n = (size_t)snprintf(line, sizeof(line), "channel %u \"%s\": ", (unsigned)channel, d.name);
+    for (uint32_t i = 0; i < d.fields && n < sizeof(line); i++) {
+        const struct can_ch_field *fld = &d.field[i];
+
+        n += (size_t)snprintf(line + n, sizeof(line) - n, "%s%s (%s%s%s", (i != 0U) ? ", " : "", fld->name,
+                              type_names[fld->type], (fld->unit[0] != '\0') ? ", " : "", fld->unit);
+        if (fld->scale != 0.0f && fld->scale != 1.0f) {
+            n += (size_t)snprintf(line + n, sizeof(line) - n, ", x%g", (double)fld->scale);
+        }
+        n += (size_t)snprintf(line + n, sizeof(line) - n, ")");
+        bytes += can_ch_type_size(fld->type);
+    }
+    say("CAN", "%s, %u bytes, DATA id 0x%03X", line, (unsigned)bytes, (unsigned)can_ch_data_id(channel, CAN_NODE_ID));
+}
+
+/* The simulator cannot tell static data from the stack exactly: it refuses what lies close to the caller's own stack
+ * (the app thread's, or the task's own 1 MB stack). The board does it by address ranges. */
+bool node_port_is_static(const void *p, size_t len)
+{
+    char here;
+    uintptr_t a = (uintptr_t)p, s = (uintptr_t)&here;
+    uintptr_t dist = (a > s) ? a - s : s - a;
+
+    return len == 0U || dist > STACK_NEAR_BYTES;
+}
+
+uint32_t node_port_lock(void)
+{
+    return 0U;                          /* one thing runs at a time */
+}
+
+void node_port_unlock(uint32_t state)
+{
+    (void)state;
 }
 
 /* receive */
@@ -441,12 +588,12 @@ static struct { uint8_t node; uint8_t channel; } listens[NODE_CAN_LISTEN_MAX];
 static uint32_t listen_count;
 static struct node_can_msg rx_queue[RX_QUEUE_LEN];
 static uint32_t rx_head, rx_tail, rx_dropped;
-static bool ignored_seen[16][NODE_CAN_CHANNELS];
+static bool ignored_seen[16][NODE_CHANNELS];
 
 bool node_can_listen(uint32_t from_node, uint32_t channel)
 {
-    if (from_node > 15U || channel >= NODE_CAN_CHANNELS) {
-        node_log("node_can_listen: node must be 0..15 and channel 0..5");
+    if (from_node > 15U || channel >= NODE_CHANNELS) {
+        node_log("node_can_listen: the node must be 0..15 and the channel 0..31");
         return false;
     }
     if (from_node == CAN_NODE_ID) {
@@ -476,7 +623,7 @@ void sim_can_inject(uint8_t from_node, uint8_t channel, const uint8_t data[8])
         wanted = wanted || (listens[i].node == from_node && listens[i].channel == channel);
     }
     if (!wanted) {
-        if (from_node < 16U && channel < NODE_CAN_CHANNELS && !ignored_seen[from_node][channel]) {
+        if (from_node < 16U && channel < NODE_CHANNELS && !ignored_seen[from_node][channel]) {
             ignored_seen[from_node][channel] = true;
             say("SIM", "message from node %u channel %u ignored: the app never called node_can_listen(%u, %u)",
                 (unsigned)from_node, (unsigned)channel, (unsigned)from_node, (unsigned)channel);
@@ -1169,36 +1316,54 @@ void node_led_auto(void)
 static void finish(void)
 {
     double seconds = (double)now_ms / 1000.0;
-    double app_fps = 0.0;
+    double app_fps = 0.0, desc_fps = 0.0, hb_fps = 0.0;
+    uint32_t registered = node_channels_registered();
 
     alarm(0);
     printf("--- sim finished: %.3f s simulated, %u loops of %u ms ---\n", seconds, (unsigned)sim_loops,
            (unsigned)APP_LOOP_MS);
-    for (uint32_t t = CAN_DATA_GPS_POS; t < SLOTS; t++) {
-        char name[16];
-
-        if (slots[t].frames == 0U) {
+    for (uint32_t t = 1; t < TELEMETRY_TYPES; t++) {
+        if (telemetry_frames[t] == 0U) {
             continue;
         }
-        if (t < CAN_DATA_USER_FIRST) {
-            snprintf(name, sizeof(name), "%s", telemetry_names[t]);
-        } else {
-            snprintf(name, sizeof(name), "ch%u", (unsigned)(t - CAN_DATA_USER_FIRST));
-        }
-        printf("CAN %s: %u frames, %.1f per second\n", name, (unsigned)slots[t].frames,
-               (seconds > 0.0) ? slots[t].frames / seconds : 0.0);
-        app_fps += (seconds > 0.0) ? slots[t].frames / seconds : 0.0;
+        printf("CAN %s: %u frames, %.1f per second\n", telemetry_names[t], (unsigned)telemetry_frames[t],
+               (seconds > 0.0) ? telemetry_frames[t] / seconds : 0.0);
+        app_fps += (seconds > 0.0) ? telemetry_frames[t] / seconds : 0.0;
     }
-    /* The base firmware only adds the heartbeat, once a second. */
-    double base_fps = 1.0;
-    double load = (app_fps + base_fps) * FRAME_BITS / BUS_BITRATE * 100.0;
-    printf("bus load of this node: about %.0f %% of a 500 kbit/s bus (app %.0f frames/s, heartbeat %.0f frame/s)\n",
-           load, app_fps, base_fps);
+    for (uint32_t c = 0; c < NODE_CHANNELS; c++) {
+        struct can_ch_desc d;
+
+        if (channel_frames[c] == 0U || !node_channel_desc(c, &d)) {
+            continue;
+        }
+        printf("CAN ch%u %s: %u frames, %.1f per second\n", (unsigned)c, d.name, (unsigned)channel_frames[c],
+               (seconds > 0.0) ? channel_frames[c] / seconds : 0.0);
+        app_fps += (seconds > 0.0) ? channel_frames[c] / seconds : 0.0;
+    }
+    if (registered != 0U) {
+        unsigned done = (unsigned)__builtin_popcount(rx_complete_mask);
+
+        printf("CAN descriptions: %u frames, %.1f per second; the receiver rebuilt %u of %u channels, each equal to "
+               "what was registered\n", (unsigned)desc_frames, (seconds > 0.0) ? desc_frames / seconds : 0.0, done,
+               (unsigned)__builtin_popcount(registered));
+        if (desc_frames == 0U && seconds >= 1.0) {
+            printf("hint: no description went out because data was due in every millisecond, so the vehicle cannot "
+                   "name your channels. Send less often.\n");
+        }
+    }
+    desc_fps = (seconds > 0.0) ? desc_frames / seconds : 0.0;
+    hb_fps = (seconds > 0.0) ? telemetry_frames[CAN_DATA_HB] / seconds : 0.0;
+    double load = (app_fps + desc_fps + hb_fps) * FRAME_BITS / BUS_BITRATE * 100.0;
+    printf("bus load of this node: about %.0f %% of a 500 kbit/s bus (app %.0f frames/s, descriptions %.0f frames/s, "
+           "heartbeat %.0f frame/s)\n", load, app_fps, desc_fps, hb_fps);
     if (load > BUS_LOAD_HINT_PCT) {
         printf("hint: that is a lot for a bus shared with other nodes. Send less often.\n");
     }
     if (rx_dropped > 0U) {
         printf("hint: %u received messages were dropped: user_loop() is too slow\n", (unsigned)rx_dropped);
+    }
+    if (can_log != NULL) {
+        fclose(can_log);
     }
     fflush(stdout);
     exit(0);
@@ -1222,6 +1387,9 @@ static void tick(void)
         if (counters[p].active) {
             counter_tick(p);
         }
+    }
+    if (now_ms % CAN_DATA_HB_MS == 0U) {
+        put_heartbeat();
     }
     can_pass();
     if (in_user && !slow_warned && now_ms - user_call_start_ms >= 2000U &&
@@ -1247,7 +1415,7 @@ void node_sleep_ms(uint32_t ms)
 
 static void usage(const char *prog)
 {
-    fprintf(stderr, "usage: %s [--seconds N]\n", prog);
+    fprintf(stderr, "usage: %s [--seconds N] [--can-log FILE]\n", prog);
     exit(64);
 }
 
@@ -1258,6 +1426,12 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
             seconds = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--can-log") == 0 && i + 1 < argc) {
+            can_log = fopen(argv[++i], "w");
+            if (can_log == NULL) {
+                fprintf(stderr, "cannot write %s\n", argv[i]);
+                return 64;
+            }
         } else {
             usage(argv[0]);
         }
@@ -1280,6 +1454,8 @@ int main(int argc, char **argv)
     user_setup();
     drop_lock_if_held("user_setup");
     leave_user();
+    put_heartbeat();                    /* the first heartbeat, then one per second from tick() */
+    can_pass();
 
     uint32_t due_ms = now_ms;
     for (;;) {
