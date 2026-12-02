@@ -102,6 +102,11 @@ static inline int32_t can_proto_get_i32le(const uint8_t *p)
  * fix at least once. If no RMC arrived for 1000 ms (GPS unplugged, no sentences), STAT + TIME are still sent every
  * 1000 ms so the ECU sees the GPS state (fix age keeps growing, fix_valid stays what it last was). Frames of a
  * group may be spread over a few ms (TX FIFO depth); the ECU should treat a group as complete at TIME.
+ *
+ * User channels (types CAN_DATA_USER_FIRST 0xA .. CAN_DATA_USER_LAST 0xF = app channels 0..5): six types left to the
+ * app running on the node. Always 8 bytes; the layout (floats, integers, bytes) is chosen by that app and is not
+ * known to this protocol, so the receiver must unpack what the sender packed. A node with CAN_CAP_USER may send them.
+ * Each channel is sent at most once per 10 ms.
  */
 #define CAN_ID_DATA_BASE          0x200U
 #define CAN_ID_DATA_MASK          0x700U  /* (id & mask) == CAN_ID_DATA_BASE selects node data */
@@ -119,13 +124,16 @@ static inline int32_t can_proto_get_i32le(const uint8_t *p)
 #define CAN_DATA_IMU_GYRO         0x7U
 #define CAN_DATA_IMU_QUAT         0x8U
 #define CAN_DATA_IMU_STAT         0x9U
+#define CAN_DATA_USER_FIRST       0xAU    /* app channel 0; app channel c is type 0xA + c */
+#define CAN_DATA_USER_LAST        0xFU    /* app channel 5 */
 
 #define CAN_DATA_HB_MS            1000U
 #define CAN_DATA_GPS_MAX_GAP_MS   1000U   /* STAT + TIME are sent at least this often */
 #define CAN_DATA_IMU_STAT_MS      1000U
 
-#define CAN_CAP_GPS               0x01U   /* HB [4] capability bits */
+#define CAN_CAP_GPS               0x01U   /* HB [4] capability bits; GPS, IMU: once the node has sent such a frame */
 #define CAN_CAP_IMU               0x02U
+#define CAN_CAP_USER              0x04U   /* node firmware can send app channels (types 0xA..0xF) */
 
 #define CAN_IMU_STATE_ABSENT      0U      /* IMU_STAT [0] */
 #define CAN_IMU_STATE_INIT        1U

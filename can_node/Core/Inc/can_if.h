@@ -1,10 +1,11 @@
 /*
- * CAN node FDCAN1 glue: node data TX (heartbeat, GPS, IMU, see common/Inc/can_proto.h) at the fixed
- * 500 kbit/s classic timing. The node receives only the OTA command / data IDs of its own node id (two hardware
- * filters, RX FIFO0 interrupt -> ota_port.c queue; see common/Inc/can_proto.h). The "can" ThreadX thread
- * (1 ms loop) queues one pending data frame per pass as the 3 element TX FIFO has room, sends a heartbeat every
- * CAN_DATA_HB_MS, a GPS group per RMC update (STAT + TIME at least every 1 s), the IMU sample frames every
- * 1000 / IMU_RATE_HZ ms (while the IMU runs) and IMU_STAT every 1 s, and recovers from bus-off.
+ * CAN node FDCAN1 glue: frame TX (heartbeat, telemetry, app channels, see common/Inc/can_proto.h) at the fixed
+ * 500 kbit/s classic timing. The node receives the OTA command / data IDs of its own node id (two hardware
+ * filters, RX FIFO0 interrupt -> ota_port.c queue; see common/Inc/can_proto.h) and the up to 8 IDs the app asked
+ * for with node_can_listen() (RX FIFO1 interrupt -> node_board.c). The "can" ThreadX thread (1 ms loop) queues one
+ * due frame per pass as the 3 element TX FIFO has room, sends a heartbeat every CAN_DATA_HB_MS and recovers from
+ * bus-off. Everything else is put by the app thread (node_board.h: can_if_put): the GPS and IMU frames by the app
+ * (apps/telemetry_node), which decides when they are due. See can_if.c for the slot rules.
  *
  * Node id (CAN_NODE_ID, CMake -DNODE_ID=0..15, default 0): low nibble of every data ID. All nodes are symmetric.
  * A full TX FIFO drops the frame (data_tx_fail).
@@ -17,7 +18,7 @@
 #include "main.h"
 #include "can_proto.h"
 
-#define CAN_NODE_STATUS_MAGIC  0xCA2D0005UL
+#define CAN_NODE_STATUS_MAGIC  0xCA2D0006UL
 
 /* init_result values */
 #define CAN_INIT_OK            0U
@@ -32,14 +33,15 @@ struct can_node_status {
     uint32_t magic;
     uint32_t init_result;       /* CAN_INIT_* (0 until the can thread has run; node_id is set once init succeeded) */
     uint32_t node_id;           /* CAN_NODE_ID */
-    uint32_t data_tx;           /* node data frames queued */
+    uint32_t data_tx;           /* heartbeat and telemetry frames queued */
     uint32_t data_tx_fail;      /* node data frames dropped (TX FIFO full / add failed) */
-    uint32_t gps_groups;        /* GPS frame groups started (RMC update or 1 s keepalive) */
+    uint32_t gps_groups;        /* GPS frame groups sent (one per GPS_STAT frame) */
     uint32_t hb_count;          /* heartbeat frames queued */
     uint32_t bus_off_count;
     uint32_t psr;               /* FDCAN1->PSR */
     uint32_t ecr;               /* FDCAN1->ECR (TEC bits 7:0, REC bits 14:8) */
-    uint32_t imu_groups;        /* IMU sample frame groups started (IMU running, one per 1000 / IMU_RATE_HZ ms) */
+    uint32_t imu_groups;        /* IMU sample frame groups sent (one per IMU_ACCEL frame) */
+    uint32_t app_tx;            /* app channel frames queued (node_can_send_*) */
 };
 
 extern volatile struct can_node_status g_can_node;

@@ -12,6 +12,11 @@ The base station polls the vehicle ECU's `telem` over the HaLow bridge and cache
 to the base station (UDP 4210). The ECUs are transparent L2 bridges between Ethernet and HaLow, so the vehicle ECU
 is also reachable from the PC.
 
+## CAN node apps
+
+Writing your own code for the CAN node? You do not need to touch the firmware: see `can_node/GUIDE.md`.
+`./node list`, `./node new <name>`, `./node sim <app>`, `./node flash <app>` and `./node log` do the work.
+
 ## Projects
 
 Each firmware project is a standalone CMake project sharing ThreadX / HAL / CMSIS (`cmake/`).
@@ -59,9 +64,10 @@ cmake --build vehicle_ecu/build --target flash_mmfw   # ECUs, once per board: MM
 - Store missing or corrupt: the radio does not start and `g_mm_log` shows `MM6108 firmware store missing/corrupt: flash it
   with the flash_mmfw target (...)`.
 
-**can_node:** `-DNODE_ID=n` sets the node id 0..15 (default 0); each node on the bus needs a unique id.
-`-DNODE_IMU=ON|OFF` (default ON) builds the BNO086 IMU driver (`imu.c`); `-DIMU_RATE_HZ=n` sets the IMU report rate 1..100 Hz
-(default 50).
+**can_node:** node id, GPS, IMU and loop period come from the app's `app.cmake` (`APP_NODE_ID`, `APP_USE_GPS`,
+`APP_USE_IMU`, `APP_LOOP_MS`; each node on the bus needs a unique id). `-DUSER_APP=<app>` picks the app (default
+`telemetry_node`, the vehicle's GPS and IMU node; other apps send no GPS or IMU frames). `-DNODE_ID=n`, `-DNODE_GPS=ON|OFF` and `-DNODE_IMU=ON|OFF` override app.cmake when given;
+`-DIMU_RATE_HZ=n` sets the IMU report rate 1..100 Hz (default 50).
 
 **vehicle_ecu / base_station** (options of `ecu_platform.cmake`; both ends must use the same SSID, passphrase and
 security):
@@ -84,7 +90,7 @@ security):
 
 | Path | What |
 |---|---|
-| `can_node/` | CAN node: `Core/Src/gps.c` (NMEA on USART1), `imu.c` (BNO086 on I2C2), `can_if.c` (FDCAN1 node data TX), `app_threadx.c` (LED + thread setup) |
+| `can_node/` | CAN node: `Core/Src/gps.c` (NMEA on USART1), `imu.c` (BNO086 on I2C2), `can_if.c` (FDCAN1 frame TX), `apps/telemetry_node` (builds and schedules the GPS and IMU frames), `app_threadx.c` (LED + thread setup) |
 | `vehicle_ecu/` | `app.c` (hooks), `can_if.c` (FDCAN1 RX), `nodes.c` (node table), `service.c` (UDP service) |
 | `base_station/` | `app.c` (hooks), `base_poll.c` (vehicle poller), `service.c` (UDP service) |
 | `ecu_platform/` | Shared ECU support; `ecu_platform.cmake` provides `ecu_firmware(<target> ROLE STA\|AP ...)` |
@@ -127,7 +133,9 @@ ID = `0x200 | type << 4 | node` (node 0..15, type 0..15); node data is `0x200..0
 GPS frames go out as a POS / VEL / STAT / TIME group about once per second (POS and VEL only after the first fix;
 STAT + TIME at least every 1000 ms). The vehicle ECU keeps one entry per node (16); a node is online if any frame
 arrived within 2.5 s. IMU ACCEL / LINACC / GYRO / QUAT go out every 1000 / `IMU_RATE_HZ` ms while the IMU is running;
-IMU_STAT is always sent by an IMU build, even when the sensor is not found.
+IMU_STAT is always sent by an IMU build, even when the sensor is not found. The CAN node sends these frames from its
+app `apps/telemetry_node` (the base firmware only sends the heartbeat), and the heartbeat sets `CAN_CAP_GPS` /
+`CAN_CAP_IMU` once the app has sent a frame of that group.
 
 ## UDP service
 

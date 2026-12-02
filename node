@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""
+node: write, simulate, build, flash and watch apps for the CAN node. Start with can_node/GUIDE.md.
+
+  ./node list                          the apps there are
+  ./node new <name>                    start your own app from the template
+  ./node sim <app> [--seconds N]       run it on this PC with fake inputs (no board needed)
+  ./node build <app>                   build the firmware for the board
+  ./node flash <app> [--no-power]      build, then program the board through a Black Magic Probe
+  ./node log [--once]                  show what the app logged (node_log) through the probe
+  ./node check                         test everything: sim and board build of every app, no warnings allowed
+
+<app> is a folder name in can_node/apps, like starter, 03_wheel_speed or examples/03_wheel_speed.
+Linux, WSL and macOS. Python 3 standard library only.
+"""
+import sys
+
+sys.dont_write_bytecode = True          # keep the repo free of __pycache__
+
+import argparse
+import difflib
+import glob
+import os
+import re
+import shutil
+import struct
+import subprocess
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+CAN_NODE = ROOT / "can_node"
+APPS = CAN_NODE / "apps"
+HARNESS = CAN_NODE / "harness"
+BUILD = CAN_NODE / "build"
+CHECK_BUILD = CAN_NODE / "build-check"
+TOOLS = ROOT / "tools"
+
+FLASH_KB, RAM_KB = 64, 32               # what an app may use (the other half of flash holds the update)
+SUBMODULES = ["cmsis_core", "cmsis_device_h5", "stm32h5xx_hal_driver", "threadx"]   # filex is not needed
+OPTSR_CUR = 0x40022050                  # FLASH option status register; bit 31 is SWAP_BANK
+LOG_MAGIC = 0x4C4F4731
+LOG_HEADER = 12                         # magic, size, head (u32 each), then the ring buffer
+
+INSTALL_HINT = {
+    "arm-none-eabi-gcc": ("sudo apt install gcc-arm-none-eabi", "brew install --cask gcc-arm-embedded"),
+    "arm-none-eabi-size": ("sudo apt install gcc-arm-none-eabi", "brew install --cask gcc-arm-embedded"),
+    "arm-none-eabi-nm": ("sudo apt install gcc-arm-none-eabi", "brew install --cask gcc-arm-embedded"),
+    "cmake": ("sudo apt install cmake", "brew install cmake"),
+    "gcc": ("sudo apt install gcc", "xcode-select --install"),
+}
+
+
+def die(message):
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def need(tool):
+    if shutil.which(tool) is None:
+        apt, brew = INSTALL_HINT.get(tool, (f"install {tool}", f"install {tool}"))
+        die(f"{tool} not found. Install it with: {brew if sys.platform == 'darwin' else apt}")
+
+
+def need_submodules():
+    missing = [m for m in SUBMODULES if not (ROOT / "third_party" / m).is_dir()
+               or not any((ROOT / "third_party" / m).iterdir())]
+    if missing:
+        paths = " ".join(f"third_party/{m}" for m in SUBMODULES)
+        die(f"missing submodules ({', '.join(missing)}). Run in {ROOT}: git submodule update --init {paths}")
+
+
+def run(cmd, **kw):
+    """Run a command, return the CompletedProcess with stdout and stderr merged into .stdout."""
+    return subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kw)
+
+
+# ---- apps ----
+
+def all_apps():
+    names = []
+    if (APPS / "starter" / "app.c").is_file():
+        names.append("starter")
+    for group in (sorted((APPS / "examples").glob("*/app.c")) if (APPS / "examples").is_dir() else []):
+        names.append(f"examples/{group.parent.name}")
+    for d in sorted(APPS.iterdir()) if APPS.is_dir() else []:
+        if d.is_dir() and d.name not in ("starter", "examples") and (d / "app.c").is_file():
+            names.append(d.name)
+    return names
+
+
+def resolve_app(name):
+    n = name.replace("\\", "/").strip("/")
+    for prefix in ("can_node/apps/", "apps/"):
+        if n.startswith(prefix):
+            n = n[len(prefix):]
+    apps = all_apps()
+    for cand in (n, f"examples/{n}"):
+        if cand in apps:
+            return cand
+    short = [a for a in apps if a.split("/")[-1].startswith(n)] if n else []     # "03" is enough if it is unique
+    if len(short) == 1:
+        return short[0]
+    close = difflib.get_close_matches(n, [a.split("/")[-1] for a in apps], n=2)
+    hint = f" Did you mean {' or '.join(close)}?" if close else ""
+    die(f"unknown app '{name}'.{hint} ./node list shows the apps.")
+
+
+def read_settings(app):
+    """The simple set(APP_... value) lines of app.cmake, checked like the CMake build checks them."""
+    cfg = {"APP_NODE_ID": 0, "APP_USE_GPS": True, "APP_USE_IMU": True, "APP_LOOP_MS": 10}
+    path = APPS / app / "app.cmake"
+    if not path.is_file():
+        return cfg
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        m = re.fullmatch(r'set\(\s*(APP_\w+)\s+"?([^\s)"]*)"?\s*\)', line.split("#")[0].strip())
+        if not m:
+            continue
+        key, value = m.groups()
+        where = f"{path.relative_to(ROOT)} line {number}: {key}"
+        if key not in cfg:
+            die(f"{path.relative_to(ROOT)} line {number}: unknown setting {key} (known: {', '.join(cfg)})")
+        if key in ("APP_NODE_ID", "APP_LOOP_MS"):
+            low, high = (0, 15) if key == "APP_NODE_ID" else (1, 1000)
+            if not re.fullmatch(r"[0-9]+", value) or not low <= int(value) <= high:
+                die(f"{where} must be a whole number {low}..{high} (got '{value}')")
+            cfg[key] = int(value)
+        else:
+            v = value.upper()
+            if v not in ("ON", "OFF", "TRUE", "FALSE", "YES", "NO", "1", "0"):
+                die(f"{where} must be ON or OFF (got '{value}')")
+            cfg[key] = v in ("ON", "TRUE", "YES", "1")
+    return cfg
+
+
+def describe(cfg):
+    return (f"node {cfg['APP_NODE_ID']}, GPS {'on' if cfg['APP_USE_GPS'] else 'off'}, "
+            f"IMU {'on' if cfg['APP_USE_IMU'] else 'off'}, loop {cfg['APP_LOOP_MS']} ms")
+
+
+def cmd_list(_args):
+    for app in all_apps():
+        cfg = read_settings(app)
+        text = (APPS / app / "app.c").read_text()
+        m = re.match(r"/\*\n \* (\w+): (.*?)\.?$", text, re.M)
+        what = m.group(2) if m else ("the template: copy it with ./node new <name>" if app == "starter" else "")
+        print(f"{app:24} {describe(cfg):42} {what[:60]}")
+
+
+def cmd_new(args):
+    name = args.name
+    if not re.fullmatch(r"[a-z0-9_]+", name):
+        die("app names use only lowercase letters, digits and _ (for example brake_sensor)")
+    target = APPS / name
+    if target.exists():
+        die(f"can_node/apps/{name} already exists. Pick another name, or edit that app.")
+    if not (APPS / "starter").is_dir():
+        die("can_node/apps/starter is missing: restore it with git checkout can_node/apps/starter")
+    target.mkdir()
+    for f in ("app.c", "app.cmake"):
+        shutil.copy(APPS / "starter" / f, target / f)
+    print(f"created can_node/apps/{name}. Edit app.c, then try: ./node sim {name}")
+
+
+# ---- simulator ----
+
+def build_sim(app, cfg):
+    """Compile the app with the simulator for this PC. Returns (executable, compiler output)."""
+    need("gcc")
+    out_dir = BUILD / "sim"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    exe = out_dir / app.replace("/", "_")
+    sources = sorted((APPS / app).glob("*.c"))
+    cmd = ["gcc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-fsanitize=address,undefined",
+           "-Werror=implicit-function-declaration", "-Werror=return-type",
+           "-Werror=incompatible-pointer-types", "-Werror=int-conversion",
+           f'-DAPP_NAME="{app}"', f"-DCAN_NODE_ID={cfg['APP_NODE_ID']}",
+           f"-DCAN_NODE_GPS={int(cfg['APP_USE_GPS'])}", f"-DCAN_NODE_IMU={int(cfg['APP_USE_IMU'])}",
+           "-DIMU_RATE_HZ=50", f"-DAPP_LOOP_MS={cfg['APP_LOOP_MS']}",
+           "-include", HARNESS / "sim" / "main.h", "-I", HARNESS / "Inc", "-I", ROOT / "common" / "Inc",
+           "-I", CAN_NODE / "Core" / "Inc", "-I", HARNESS / "sim", "-I", APPS / app,
+           *sources, HARNESS / "sim" / "sim.c", HARNESS / "Src" / "node_common.c", "-lm", "-o", exe]
+    r = run(cmd)
+    if r.returncode != 0:
+        print(r.stdout, file=sys.stderr, end="")
+        if "libasan" in r.stdout or "libubsan" in r.stdout:
+            die("the sanitizer libraries are missing. Install them with: sudo apt install libasan8 libubsan1")
+        die(f"{app} does not compile (messages above)")
+    return exe, r.stdout
+
+
+def cmd_sim(args):
+    app = resolve_app(args.app)
+    cfg = read_settings(app)
+    exe, warnings = build_sim(app, cfg)
+    if warnings:
+        print(warnings, end="")
+    sys.stdout.flush()
+    try:
+        sys.exit(subprocess.run([str(exe), "--seconds", str(args.seconds)]).returncode)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+# ---- board build ----
+
+def arm_build(app, build_dir, extra=()):
+    """Configure and build for the board. Returns (ok, output)."""
+    need("cmake")
+    need("arm-none-eabi-gcc")
+    need_submodules()
+    r = run(["cmake", "-S", CAN_NODE, "-B", build_dir, f"-DUSER_APP={app}", *extra])
+    if r.returncode != 0:
+        return False, r.stdout
+    out = r.stdout
+    r = run(["cmake", "--build", build_dir, "-j"])
+    return r.returncode == 0, out + r.stdout
+
+
+def sizes(build_dir):
+    need("arm-none-eabi-size")
+    r = run(["arm-none-eabi-size", Path(build_dir) / "can_node.elf"])
+    fields = r.stdout.splitlines()[-1].split()
+    text, data, bss = int(fields[0]), int(fields[1]), int(fields[2])
+    flash, ram = text + data, data + bss
+    return flash, ram
+
+
+def size_text(flash, ram):
+    return (f"flash {flash / 1024:.1f} KB of {FLASH_KB} KB ({100 * flash / (FLASH_KB * 1024):.0f} %), "
+            f"RAM {ram / 1024:.1f} KB of {RAM_KB} KB ({100 * ram / (RAM_KB * 1024):.0f} %)")
+
+
+def do_build(app, extra=()):
+    need("cmake")
+    need("arm-none-eabi-gcc")
+    need_submodules()
+    cfg = read_settings(app)
+    print(f"building {app} ({describe(cfg)}) ...")
+    ok, out = arm_build(app, BUILD, extra)
+    if not ok:
+        print(out, file=sys.stderr, end="")
+        die(f"the build of {app} failed (messages above)")
+    if re.search(r"warning:|CMake Warning", out):
+        print(out, end="")
+    flash, ram = sizes(BUILD)
+    print(f"built {app}: {size_text(flash, ram)}")
+
+
+def cmd_build(args):
+    do_build(resolve_app(args.app))
+
+
+# ---- probe ----
+
+class ProbeError(Exception):
+    pass
+
+
+def probe_module():
+    sys.path.insert(0, str(TOOLS))
+    import bmp_flash
+    return bmp_flash
+
+
+def find_probe(port):
+    if port:
+        return port
+    try:
+        return probe_module().find_port()
+    except SystemExit:
+        die("no Black Magic Probe found. Plug it in (it shows up in /dev/serial/by-id), or pass --port /dev/ttyACM0")
+
+
+def open_probe(port):
+    try:
+        g = probe_module().GdbRemote(port)
+    except PermissionError:
+        die(f"no permission to open {port}. Run once: sudo usermod -aG dialout $USER, then log in again")
+    except OSError as e:
+        die(f"cannot open {port}: {e}")
+    return g
+
+
+def probe_setup(g):
+    sup = g.cmd("qSupported:multiprocess+")
+    for item in sup.split(b";"):
+        if item.startswith(b"PacketSize="):
+            g.packet_size = int(item.split(b"=")[1], 16)
+
+
+def attach(g, power=False):
+    try:
+        if power:
+            g.monitor("tpwr enable")
+            time.sleep(0.5)
+        out, r = g.monitor("swdp_scan", timeout=15)
+        if r != b"OK" or "STM32" not in out:
+            raise ProbeError("no board found on SWD: is it powered and connected to the probe?")
+        r = g.cmd("vAttach;1")
+        if not (r.startswith(b"T") or r.startswith(b"S")):
+            raise ProbeError(f"the probe could not attach to the board ({r!r})")
+    except (TimeoutError, IOError) as e:
+        raise ProbeError(f"the probe does not answer ({e})")
+
+
+def detach(g):
+    try:
+        g.cmd("D", timeout=2)
+    except (TimeoutError, IOError, OSError):
+        pass
+
+
+def read_mem(g, addr, n):
+    out = bytearray()
+    chunk = max(16, (g.packet_size - 16) // 2)
+    while len(out) < n:
+        step = min(chunk, n - len(out))
+        r = g.cmd(f"m{addr + len(out):x},{step:x}")
+        if r.startswith(b"E") or len(r) != 2 * step:
+            raise ProbeError(f"memory read at 0x{addr + len(out):08x} failed ({r[:20]!r})")
+        out += bytes.fromhex(r.decode())
+    return bytes(out)
+
+
+def board_is_swapped(g):
+    return bool(struct.unpack("<I", read_mem(g, OPTSR_CUR, 4))[0] >> 31)
+
+
+def cmd_flash(args):
+    app = resolve_app(args.app)
+    port = find_probe(args.port)
+    power = "OFF" if args.no_power else "ON"
+    do_build(app, [f"-DBMP_TPWR={power}", f"-DBMP_PORT={port}"])
+    g = open_probe(port)
+    try:
+        probe_setup(g)
+        attach(g, power=not args.no_power)
+        try:
+            swapped = board_is_swapped(g)
+        finally:
+            detach(g)
+    except ProbeError as e:
+        die(str(e))
+    finally:
+        g.close()
+    if swapped:
+        die("not flashing: this board runs from the other flash bank (SWAP_BANK is set), so its last update came "
+            "over the air. Flashing over the probe would corrupt it. Ask the firmware lead to unswap it first "
+            "(they have a script), then run this again.")
+    print("flashing ...")
+    sys.stdout.flush()
+    r = subprocess.run(["cmake", "--build", str(BUILD), "--target", "flash"])
+    if r.returncode != 0:
+        die("flashing failed (messages above)")
+    print(f"flashed {app}. Watch it with: ./node log")
+
+
+# ---- log ----
+
+class LogReader:
+    """Follows the log ring buffer g_node_log on the board. Feed it a connected GdbRemote each poll."""
+
+    def __init__(self, addr):
+        self.addr = addr
+        self.head = None
+        self.partial = ""
+        self.skip_to_newline = False
+
+    def poll(self, g):
+        """Returns the new complete lines (and notices) since the last poll."""
+        magic, size, head = struct.unpack("<III", read_mem(g, self.addr, LOG_HEADER))
+        if magic != LOG_MAGIC or not 16 <= size <= 65536:
+            raise ProbeError("board runs different firmware: ./node flash <app>")
+        notes = []
+        if self.head is None or head < self.head:
+            if self.head is not None:
+                notes.append("--- the board restarted ---")
+                self.partial = ""
+            start = max(0, head - size)
+            self.skip_to_newline = start > 0                # the oldest line is cut off
+        elif head - self.head > size:
+            notes.append(f"--- {head - self.head - size} bytes of log were lost: polling too slow ---")
+            self.partial = ""
+            start = head - size
+            self.skip_to_newline = True
+        else:
+            start = self.head
+        self.head = head
+        count = head - start
+        first = min(count, size - start % size)
+        data = read_mem(g, self.addr + LOG_HEADER + start % size, first)
+        if count > first:
+            data += read_mem(g, self.addr + LOG_HEADER, count - first)
+        text = self.partial + data.decode("utf-8", "replace")
+        if self.skip_to_newline:
+            if "\n" not in text:
+                self.partial = ""
+                return notes
+            text = text.split("\n", 1)[1]
+            self.skip_to_newline = False
+        *lines, self.partial = text.split("\n")
+        return notes + lines
+
+
+def symbol_address(elf, name):
+    need("arm-none-eabi-nm")
+    for line in run(["arm-none-eabi-nm", elf]).stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[2] == name:
+            return int(parts[0], 16)
+    die(f"{name} is not in {elf.relative_to(ROOT)}: build with ./node build <app> first")
+
+
+def where_is(elf, pc, cache={}):
+    """Function and file:line for a code address, from the elf."""
+    if pc not in cache:
+        cache[pc] = None
+        if shutil.which("arm-none-eabi-addr2line"):
+            out = run(["arm-none-eabi-addr2line", "-f", "-C", "-e", elf, f"0x{pc:x}"]).stdout.splitlines()
+            if len(out) >= 2 and out[0] != "??":
+                place = out[1]
+                try:
+                    place = os.path.relpath(place.rsplit(":", 1)[0], ROOT) + ":" + place.rsplit(":", 1)[1]
+                except ValueError:
+                    pass
+                cache[pc] = f"{out[0]} ({place})"
+    return cache[pc]
+
+
+def show_lines(lines, elf):
+    for line in lines:
+        print(line)
+        m = re.search(r"pc=0x([0-9a-fA-F]+)", line)
+        if m:
+            place = where_is(elf, int(m.group(1), 16))
+            if place:
+                print(f"           = {place}")
+    sys.stdout.flush()
+
+
+def cmd_log(args):
+    elf = BUILD / "can_node.elf"
+    if not elf.is_file():
+        die("no build found. Run ./node build <app> (or ./node flash <app>) first")
+    reader = LogReader(symbol_address(elf, "g_node_log"))
+    port = find_probe(args.port)
+    g = open_probe(port)
+    complaint = False
+    try:
+        probe_setup(g)
+        while True:
+            try:
+                attach(g)
+                try:
+                    lines = reader.poll(g)
+                finally:
+                    detach(g)                               # always: the core is stopped while attached
+                complaint = False
+                show_lines(lines, elf)
+            except ProbeError as e:
+                if args.once or "different firmware" in str(e):
+                    die(str(e))
+                if not complaint:
+                    print(f"--- {e} (still trying) ---")
+                    complaint = True
+            if args.once:
+                return
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print()
+    finally:
+        g.close()
+
+
+# ---- check ----
+
+def cmd_check(_args):
+    need("gcc")
+    need("cmake")
+    need("arm-none-eabi-gcc")
+    need_submodules()
+    failed = []
+
+    def fail(what, text):
+        print(f"FAIL  {what}")
+        print(text, end="" if text.endswith("\n") else "\n")
+        failed.append(what)
+
+    out_dir = BUILD / "sim"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    exe = out_dir / "test_common"
+    r = run(["gcc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-fsanitize=address,undefined", "-I", HARNESS / "Inc", "-I", ROOT / "common" / "Inc",
+             HARNESS / "sim" / "test_common.c", HARNESS / "Src" / "node_common.c", "-lm", "-o", exe])
+    if r.returncode != 0 or r.stdout.strip():
+        fail("test_common (build)", r.stdout)
+    else:
+        r = run([exe])
+        if r.returncode != 0:
+            fail("test_common", r.stdout)
+        else:
+            print(f"ok    {r.stdout.strip()}")
+
+    for app in all_apps():
+        cfg = read_settings(app)
+        exe, warnings = build_sim(app, cfg)
+        if warnings.strip():
+            fail(f"{app} (sim build has warnings)", warnings)
+            continue
+        r = run([exe, "--seconds", "2"])
+        if r.returncode != 0:
+            fail(f"{app} (sim exit code {r.returncode})", r.stdout[-2000:])
+            continue
+        ok, out = arm_build(app, CHECK_BUILD, ["-DCMAKE_BUILD_TYPE=Release"])
+        if not ok or re.search(r"warning:|CMake Warning", out):
+            fail(f"{app} (board build)", out)
+            continue
+        flash, ram = sizes(CHECK_BUILD)
+        print(f"ok    {app:26} sim ok, board build ok: {size_text(flash, ram)}")
+
+    if failed:
+        print(f"\ncheck FAILED: {len(failed)} problem(s)")
+        sys.exit(1)
+    print("\ncheck passed")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="./node", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True, metavar="command")
+
+    sub.add_parser("list", help="show the apps").set_defaults(func=cmd_list)
+    p = sub.add_parser("new", help="start your own app from the template")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_new)
+    p = sub.add_parser("sim", help="run an app on this PC")
+    p.add_argument("app")
+    p.add_argument("--seconds", type=float, default=5.0, help="simulated seconds to run (default 5)")
+    p.set_defaults(func=cmd_sim)
+    p = sub.add_parser("build", help="build the firmware for an app")
+    p.add_argument("app")
+    p.set_defaults(func=cmd_build)
+    p = sub.add_parser("flash", help="build and program the board through a Black Magic Probe")
+    p.add_argument("app")
+    p.add_argument("--no-power", action="store_true",
+                   help="the board has its own supply: do not power it from the probe")
+    p.add_argument("--port", help="probe serial port (default: found automatically)")
+    p.set_defaults(func=cmd_flash)
+    p = sub.add_parser("log", help="show the app's log from the board through the probe",
+                       description="Reads the log ring buffer of the running board every 0.5 s. Each read stops the "
+                                   "processor for a few milliseconds (the base firmware does not mind). Ctrl-C quits.")
+    p.add_argument("--once", action="store_true", help="print what is there now and quit")
+    p.add_argument("--port", help="probe serial port (default: found automatically)")
+    p.set_defaults(func=cmd_log)
+    sub.add_parser("check", help="test everything").set_defaults(func=cmd_check)
+
+    args = ap.parse_args()
+    if hasattr(args, "seconds") and not 0 < args.seconds <= 86400:
+        die("--seconds must be between 0 and 86400")
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

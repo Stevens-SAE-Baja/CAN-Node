@@ -168,6 +168,16 @@ SECTIONS
     __bss_end__ = _ebss;
   } >RAM
 
+  /* Survives a reset: the crash record (harness/Src/node_fault.c). Not in .bss, so the startup code leaves it alone,
+   * and before ._user_heap_stack so that _end stays the end of the data. NOLOAD: it is not in the .bin. */
+  .noinit (NOLOAD) :
+  {
+    . = ALIGN(4);
+    *(.noinit)
+    *(.noinit*)
+    . = ALIGN(4);
+  } >RAM
+
   /* User_heap_stack section, used to check that there is enough "RAM" Ram  type memory left */
   ._user_heap_stack :
   {

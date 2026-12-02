@@ -5,6 +5,7 @@
 #include "tx_api.h"
 #include "ota.h"
 #include "wdg.h"
+#include "node_board.h"
 
 static void SystemClock_Config(void);
 static void GPIO_Init(void);
@@ -13,6 +14,7 @@ int main(void)
 {
     HAL_Init();               /* SysTick at 1 kHz from the reset clock (HSI 32 MHz) */
     ota_boot_check();         /* trial-boot counting / rollback to the previous image (may reset) */
+    node_fault_boot();        /* did the last run crash? how many times in a row? (app safe mode) */
     wdg_init();               /* IWDG ~2 s, refreshed by the wdg thread once the kernel runs */
     SystemClock_Config();     /* 250 MHz from HSE; HAL re-arms SysTick at 1 kHz */
     GPIO_Init();

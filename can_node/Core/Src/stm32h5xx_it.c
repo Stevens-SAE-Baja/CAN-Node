@@ -3,38 +3,26 @@
  * ThreadX supplies PendSV_Handler and SVC_Handler (tx_thread_schedule.S); do not define them here.
  */
 #include "main.h"
+#include "node_board.h"
 
 extern void _tx_timer_interrupt(void);
 
-void NMI_Handler(void)
-{
-    for (;;) {
-    }
-}
+/* Fault handlers: record the fault and reset (harness/Src/node_fault.c); stay in a loop if a debugger is attached. */
+extern void node_fault_entry(void);
+#define STR_(x) #x
+#define STR(x) STR_(x)
+#define FAULT_HANDLER(name, kind) \
+    __attribute__((naked)) void name(void) { __asm volatile("movs r0, #" STR(kind) "\n b node_fault_entry\n"); }
 
-void HardFault_Handler(void)
-{
-    for (;;) {
-    }
-}
+FAULT_HANDLER(NMI_Handler, NODE_FAULT_NMI)
 
-void MemManage_Handler(void)
-{
-    for (;;) {
-    }
-}
+FAULT_HANDLER(HardFault_Handler, NODE_FAULT_HARD)
 
-void BusFault_Handler(void)
-{
-    for (;;) {
-    }
-}
+FAULT_HANDLER(MemManage_Handler, NODE_FAULT_MEM)
 
-void UsageFault_Handler(void)
-{
-    for (;;) {
-    }
-}
+FAULT_HANDLER(BusFault_Handler, NODE_FAULT_BUS)
+
+FAULT_HANDLER(UsageFault_Handler, NODE_FAULT_USAGE)
 
 void DebugMon_Handler(void)
 {

@@ -1,23 +1,28 @@
 /*
  * CAN node FDCAN1 glue (see can_if.h). HSE (25 MHz) kernel clock, fixed classic 500 kbit/s timing from
- * common/Inc/can_proto.h. RX: exactly two standard filters (OTA command 0x600|node and OTA data 0x640|node, see
- * "Over-the-air firmware update" in can_proto.h) into RX FIFO0; everything else is rejected. The RX interrupt
- * copies those frames into the ota thread's queue (ota_port.c).
+ * common/Inc/can_proto.h. RX: one standard dual filter (OTA command 0x600|node and OTA data 0x640|node, see
+ * "Over-the-air firmware update" in can_proto.h) into RX FIFO0, whose interrupt copies those frames into the ota
+ * thread's queue (ota_port.c); plus up to NODE_CAN_LISTEN_MAX exact IDs the app asked for (node_can_listen), as four
+ * more dual filters into RX FIFO1 (interrupt on line 0 too) and from there to the app (node_board.c). Everything
+ * else is rejected.
  * PA11 = FDCAN1_RX, PA12 = FDCAN1_TX (AF9) to a TCAN332 transceiver (no standby pin).
  *
- * Node data (heartbeat, GPS, IMU, see common/Inc/can_proto.h) is sent by the can thread. Frames are built when
- * due, marked in data_pending and queued one per 1 ms loop pass while the TX FIFO has a free element, so a group
- * of 4 frames never overflows the 3 element FIFO. A full FIFO drops the frame (data_tx_fail). The lowest pending
- * type goes first (HB, GPS, then IMU), so the IMU frames (4 x IMU_RATE_HZ per second, at most 400 of the 1000
- * passes per second) cannot starve the heartbeat or GPS; a still pending IMU frame is simply rebuilt with the
- * newer sample at the next period.
+ * Everything the node sends (heartbeat, telemetry, app channels, see common/Inc/can_proto.h) goes through one slot
+ * per CAN_DATA_* type holding the latest value: a newer value replaces one that has not gone out yet. The can
+ * thread puts the heartbeat there; the app thread puts telemetry (node_telemetry_send, type 1..9) and app channels
+ * (node_can_send_*, type 0xA..0xF) with can_if_put(). Each 1 ms loop pass the can thread queues the lowest due slot
+ * (HB, then telemetry, then app channels) while the TX FIFO has a free element, so a group of 4 frames never
+ * overflows the 3 element FIFO. A slot is due again TELEMETRY_MIN_GAP_MS (telemetry) or NODE_CAN_MIN_GAP_MS (app
+ * channel) after its last frame. A full FIFO drops the frame (data_tx_fail). What is sent and when is decided by the
+ * app (apps/telemetry_node does it for GPS and IMU); the heartbeat claims CAN_CAP_GPS / CAN_CAP_IMU only after the
+ * first frame of that group went out.
  */
 #include "can_if.h"
-#include "gps.h"
-#include "imu.h"
 #include "ota_port.h"
 #include "wdg.h"
 #include "tx_api.h"
+#include "node_api.h"
+#include "node_board.h"
 
 #ifndef CAN_NODE_ID
 #define CAN_NODE_ID             0U      /* set by CMake NODE_ID */
@@ -29,6 +34,10 @@
 #define CAN_THREAD_STACK_SIZE   2048U
 #define CAN_THREAD_PRIORITY     9U
 #define CAN_RX_IRQ_PRIORITY     6U
+#define LISTEN_FILTERS          (NODE_CAN_LISTEN_MAX / 2U)      /* dual filters, after the OTA one at index 0 */
+
+#define TELEMETRY_MIN_GAP_MS    5U
+#define SLOTS                   (CAN_DATA_USER_LAST + 1U)
 
 #define MS_TO_TICKS(ms)  ((ULONG)(((ms) * TX_TIMER_TICKS_PER_SECOND) / 1000UL))
 
@@ -36,17 +45,20 @@ volatile struct can_node_status g_can_node = { .magic = CAN_NODE_STATUS_MAGIC };
 
 static FDCAN_HandleTypeDef hfdcan;
 
-/* node data scheduling (thread only); one pending bit per CAN_DATA_* type */
-static uint32_t data_pending;
-static uint32_t data_last_group_ms;
-static uint32_t data_last_rmc;
-static uint8_t  data_hb_seq;
-static struct gps_fix_snapshot data_snap;
-#if CAN_NODE_IMU
-static struct imu_snapshot data_imu;
-static ULONG data_next_imu;                 /* tick of the next IMU sample frames / IMU_STAT */
-static ULONG data_next_imu_stat;
-#endif
+/* sending: the latest value of each type; the can thread sends it when due (written from the app thread too) */
+static struct {
+    uint8_t  data[8];
+    uint8_t  dirty;                         /* written and not sent yet */
+    uint8_t  sent_once;
+    uint32_t last_ms;                       /* when it was last sent */
+} slot[SLOTS];
+static uint8_t data_hb_seq;
+static uint8_t data_caps = CAN_CAP_USER;    /* the heartbeat's capabilities, grows as groups are sent */
+
+/* node_can_listen() table: grows only, so filters that are not used yet stay zero = disabled */
+static volatile uint32_t listen_id[NODE_CAN_LISTEN_MAX];
+static volatile uint32_t listen_count;
+static uint32_t listen_applied;
 
 static TX_THREAD can_thread;
 static ULONG can_thread_stack[CAN_THREAD_STACK_SIZE / sizeof(ULONG)];
@@ -142,6 +154,155 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *h, uint32_t RxFifo0ITs)
     }
 }
 
+/* RX FIFO1 interrupt: the app's node_can_listen() messages, handed to the app thread (node_board.c). */
+void HAL_FDCAN_RxFifo1Callback(FDCAN_HandleTypeDef *h, uint32_t RxFifo1ITs)
+{
+    FDCAN_RxHeaderTypeDef hdr;
+    uint8_t d[8];
+
+    if ((RxFifo1ITs & FDCAN_IT_RX_FIFO1_NEW_MESSAGE) == 0U) {
+        return;
+    }
+    while (HAL_FDCAN_GetRxFifoFillLevel(h, FDCAN_RX_FIFO1) != 0U &&
+           HAL_FDCAN_GetRxMessage(h, FDCAN_RX_FIFO1, &hdr, d) == HAL_OK) {
+        if (hdr.IdType == FDCAN_STANDARD_ID) {
+            node_board_can_rx_isr(hdr.Identifier, can_proto_dlc_bytes(hdr.DataLength), d);
+        }
+    }
+}
+
+/* Called from the app thread; the can thread writes the filter elements (it owns the controller). */
+bool can_if_listen_add(uint32_t id)
+{
+    TX_INTERRUPT_SAVE_AREA
+    bool ok = true;
+
+    TX_DISABLE
+    uint32_t n = listen_count;
+
+    for (uint32_t i = 0; i < n; i++) {
+        if (listen_id[i] == id) {
+            TX_RESTORE
+            return true;
+        }
+    }
+    if (n < NODE_CAN_LISTEN_MAX) {
+        listen_id[n] = id;
+        listen_count = n + 1U;
+    } else {
+        ok = false;
+    }
+    TX_RESTORE
+    return ok;
+}
+
+/* Write the listen table into filter elements 1..4 (two IDs each; an odd one is paired with itself). Legal while the
+ * controller runs: HAL_FDCAN_ConfigFilter accepts state READY or BUSY, and each element is one 32 bit write. */
+static void listen_apply(void)
+{
+    uint32_t n = listen_count;
+
+    for (uint32_t i = 0; i < n; i += 2U) {
+        FDCAN_FilterTypeDef flt = {0};
+
+        flt.IdType = FDCAN_STANDARD_ID;
+        flt.FilterIndex = 1U + i / 2U;
+        flt.FilterType = FDCAN_FILTER_DUAL;
+        flt.FilterConfig = FDCAN_FILTER_TO_RXFIFO1;
+        flt.FilterID1 = listen_id[i];
+        flt.FilterID2 = (i + 1U < n) ? listen_id[i + 1U] : listen_id[i];
+        (void)HAL_FDCAN_ConfigFilter(&hfdcan, &flt);
+    }
+    listen_applied = n;
+}
+
+ /* ---- sending ---- */
+
+/* Any thread: the latest value for a type; it goes out when due. */
+void can_if_put(uint32_t type, const uint8_t d[8])
+{
+    TX_INTERRUPT_SAVE_AREA
+
+    if (type >= SLOTS) {
+        return;
+    }
+    TX_DISABLE
+    for (uint32_t i = 0; i < 8U; i++) {
+        slot[type].data[i] = d[i];
+    }
+    slot[type].dirty = 1;
+    TX_RESTORE
+}
+
+static void hb_put(void)
+{
+    uint8_t d[8] = {0};
+
+    can_proto_put_u32le(&d[0], uptime_ms());
+    d[4] = data_caps;
+    d[5] = CAN_DATA_PROTO_VER;
+    d[6] = data_hb_seq++;
+    can_if_put(CAN_DATA_HB, d);
+}
+
+/* Count what went out, and remember which groups this node really sends. */
+static void sent_ok(uint32_t type)
+{
+    if (type >= CAN_DATA_USER_FIRST) {
+        g_can_node.app_tx++;
+        return;
+    }
+    g_can_node.data_tx++;
+    if (type == CAN_DATA_HB) {
+        g_can_node.hb_count++;
+    } else if (type <= CAN_DATA_GPS_TIME) {
+        data_caps |= CAN_CAP_GPS;
+    } else {
+        data_caps |= CAN_CAP_IMU;
+    }
+    if (type == CAN_DATA_GPS_STAT) {
+        g_can_node.gps_groups++;
+    } else if (type == CAN_DATA_IMU_ACCEL) {
+        g_can_node.imu_groups++;
+    }
+}
+
+/* Queue the lowest due slot if the TX FIFO has room. */
+static void data_send_one(void)
+{
+    uint8_t d[8];
+    uint32_t now = uptime_ms();
+
+    if (HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan) == 0U) {
+        return;
+    }
+    for (uint32_t type = 0; type < SLOTS; type++) {
+        uint32_t gap = (type < CAN_DATA_USER_FIRST) ? TELEMETRY_MIN_GAP_MS : NODE_CAN_MIN_GAP_MS;
+        TX_INTERRUPT_SAVE_AREA
+        int due;
+
+        TX_DISABLE
+        due = slot[type].dirty && (!slot[type].sent_once || (now - slot[type].last_ms) >= gap);
+        if (due) {
+            for (uint32_t i = 0; i < 8U; i++) {
+                d[i] = slot[type].data[i];
+            }
+            slot[type].dirty = 0;
+        }
+        TX_RESTORE
+        if (due) {
+            slot[type].sent_once = 1;
+            slot[type].last_ms = now;
+            if (tx_queue(can_data_id(type, CAN_NODE_ID), d) == 0) {
+                sent_ok(type);
+            } else {
+                g_can_node.data_tx_fail++;
+            }
+            return;
+        }
+    }
+}
+
 /* ---- configuration ---- */
 
 static uint32_t can_init(void)
@@ -169,7 +330,7 @@ static uint32_t can_init(void)
     hfdcan.Init.DataSyncJumpWidth = 4;
     hfdcan.Init.DataTimeSeg1 = 15;
     hfdcan.Init.DataTimeSeg2 = 4;
-    hfdcan.Init.StdFiltersNbr = 1;                  /* one dual-ID filter: OTA command + OTA data */
+    hfdcan.Init.StdFiltersNbr = 1U + LISTEN_FILTERS;    /* OTA command + data, then the app's listen IDs */
     hfdcan.Init.ExtFiltersNbr = 0;
     hfdcan.Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
     if (HAL_FDCAN_Init(&hfdcan) != HAL_OK) {
@@ -192,7 +353,10 @@ static uint32_t can_init(void)
             return CAN_INIT_ERR_FILTER;
         }
     }
-    if (HAL_FDCAN_ActivateNotification(&hfdcan, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0) != HAL_OK) {
+    /* ILS is 0 after reset: both RX FIFO interrupts are on line 0 (FDCAN1_IT0). The unused filter elements are
+     * zero (HAL_FDCAN_Init clears the message RAM) = disabled. */
+    if (HAL_FDCAN_ActivateNotification(&hfdcan, FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO1_NEW_MESSAGE, 0) !=
+        HAL_OK) {
         return CAN_INIT_ERR_FILTER;
     }
     HAL_NVIC_SetPriority(FDCAN1_IT0_IRQn, CAN_RX_IRQ_PRIORITY, 0);
@@ -201,209 +365,6 @@ static uint32_t can_init(void)
         return CAN_INIT_ERR_START;
     }
     return CAN_INIT_OK;
-}
-
-static uint8_t sat8(uint32_t v)
-{
-    return (v > 255U) ? 255U : (uint8_t)v;
-}
-
-/* ---- node data (thread context) ---- */
-
-#define DATA_BIT(type)      (1UL << (type))
-#define DATA_GPS_BITS       (DATA_BIT(CAN_DATA_GPS_POS) | DATA_BIT(CAN_DATA_GPS_VEL) | \
-                             DATA_BIT(CAN_DATA_GPS_STAT) | DATA_BIT(CAN_DATA_GPS_TIME))
-#define DATA_LAST_TYPE      (CAN_NODE_IMU ? CAN_DATA_IMU_STAT : CAN_DATA_GPS_TIME)
-#define IMU_PERIOD_MS       (1000U / IMU_RATE_HZ)
-
-static uint32_t sat_u16(uint32_t v)
-{
-    return (v > 0xFFFFU) ? 0xFFFFU : v;
-}
-
-#if CAN_NODE_IMU
-/* IMU ACCEL / LINACC / GYRO share a layout: x, y, z int16 LE, accuracy, sample sequence. */
-static void imu_put_vec(uint8_t *d, const int16_t v[3], uint32_t acc, uint32_t count)
-{
-    for (uint32_t k = 0; k < 3U; k++) {
-        can_proto_put_u16le(&d[2U * k], (uint16_t)v[k]);
-    }
-    d[6] = (uint8_t)(acc & 3U);
-    d[7] = (uint8_t)count;
-}
-#endif
-
-/* Fill the 8 byte payload for a due node data frame of this type. */
-static void data_build(uint32_t type, uint8_t *d)
-{
-    const struct gps_fix_snapshot *g = &data_snap;
-
-    for (uint32_t i = 0; i < CAN_DATA_DLC; i++) {
-        d[i] = 0;
-    }
-    switch (type) {
-    case CAN_DATA_HB:
-        can_proto_put_u32le(&d[0], uptime_ms());
-        d[4] = CAN_CAP_GPS | (CAN_NODE_IMU ? CAN_CAP_IMU : 0U);
-        d[5] = CAN_DATA_PROTO_VER;
-        d[6] = data_hb_seq++;
-        break;
-    case CAN_DATA_GPS_POS:
-        can_proto_put_u32le(&d[0], (uint32_t)g->lat_e7);
-        can_proto_put_u32le(&d[4], (uint32_t)g->lon_e7);
-        break;
-    case CAN_DATA_GPS_VEL: {
-        uint32_t cmps = (g->speed_mmps > 0) ? (uint32_t)g->speed_mmps / 10U : 0U;
-
-        can_proto_put_u32le(&d[0], (uint32_t)g->alt_cm);
-        can_proto_put_u16le(&d[4], sat_u16(cmps));
-        can_proto_put_u16le(&d[6], sat_u16(g->course_x100));
-        break;
-    }
-    case CAN_DATA_GPS_STAT: {
-        uint32_t q = (g->fix_quality > CAN_GPS_STAT_QUAL_MASK) ? CAN_GPS_STAT_QUAL_MASK : g->fix_quality;
-
-        d[0] = (uint8_t)((g->fix_valid ? CAN_GPS_STAT_FIX_VALID : 0U) | (q << CAN_GPS_STAT_QUAL_SHIFT));
-        d[1] = sat8(g->satellites);
-        can_proto_put_u16le(&d[2], sat_u16(g->hdop_x100));
-        can_proto_put_u32le(&d[4], g->have_fix_ever ? (uint32_t)(uptime_ms() - g->last_fix_ms)
-                                                     : CAN_GPS_FIX_AGE_NEVER);
-        break;
-    }
-    case CAN_DATA_GPS_TIME: {
-        uint32_t hms = g->utc_hhmmss;
-        uint32_t ms = (hms / 10000U) * 3600000U + ((hms / 100U) % 100U) * 60000U + (hms % 100U) * 1000U +
-                      g->utc_ms;
-        uint32_t dmy = g->date_ddmmyy;
-        uint32_t day = dmy / 10000U, mon = (dmy / 100U) % 100U, yr = dmy % 100U;
-
-        if (day < 1U || day > 31U || mon < 1U || mon > 12U) {
-            day = mon = yr = 0;
-        }
-        can_proto_put_u32le(&d[0], ms);
-        d[4] = (uint8_t)day;
-        d[5] = (uint8_t)mon;
-        d[6] = (uint8_t)yr;
-        break;
-    }
-#if CAN_NODE_IMU
-    case CAN_DATA_IMU_ACCEL:
-        imu_put_vec(d, data_imu.accel, data_imu.accel_acc, data_imu.accel_count);
-        break;
-    case CAN_DATA_IMU_LINACC:
-        imu_put_vec(d, data_imu.lin, data_imu.lin_acc, data_imu.lin_count);
-        break;
-    case CAN_DATA_IMU_GYRO:
-        imu_put_vec(d, data_imu.gyro, data_imu.gyro_acc, data_imu.gyro_count);
-        break;
-    case CAN_DATA_IMU_QUAT:
-        for (uint32_t k = 0; k < 4U; k++) {
-            can_proto_put_u16le(&d[2U * k], (uint16_t)data_imu.quat[k]);
-        }
-        break;
-    case CAN_DATA_IMU_STAT:
-        d[0] = (uint8_t)data_imu.state;
-        d[1] = (uint8_t)(data_imu.quat_acc & 3U);
-        can_proto_put_u16le(&d[2], sat_u16(data_imu.heading_acc_x100));
-        d[4] = sat8(data_imu.resets);
-        d[5] = sat8(data_imu.i2c_errors);
-        d[6] = (uint8_t)IMU_RATE_HZ;
-        break;
-#endif
-    default:
-        break;
-    }
-}
-
-/* Decide what is due: heartbeat every CAN_DATA_HB_MS, a GPS group per new RMC (or at least every 1 s, STAT + TIME). */
-static void data_schedule(ULONG *next_hb)
-{
-    uint32_t now = uptime_ms();
-
-    if ((LONG)(tx_time_get() - *next_hb) >= 0) {
-        *next_hb += MS_TO_TICKS(CAN_DATA_HB_MS);
-        data_pending |= DATA_BIT(CAN_DATA_HB);
-    }
-
-    if ((data_pending & DATA_GPS_BITS) == 0U) {
-        uint32_t rmc = g_gps.rmc_count;
-        int fresh = (rmc != data_last_rmc);
-
-        if (fresh || (now - data_last_group_ms) >= CAN_DATA_GPS_MAX_GAP_MS) {
-            gps_get_snapshot(&data_snap);
-            data_last_rmc = data_snap.rmc_count;
-            data_last_group_ms = now;
-            data_pending |= DATA_BIT(CAN_DATA_GPS_STAT) | DATA_BIT(CAN_DATA_GPS_TIME);
-            if (fresh && data_snap.have_fix_ever) {
-                data_pending |= DATA_BIT(CAN_DATA_GPS_POS) | DATA_BIT(CAN_DATA_GPS_VEL);
-            }
-            g_can_node.gps_groups++;
-        }
-    }
-}
-
-#if CAN_NODE_IMU
-/* IMU: the four sample frames every IMU_PERIOD_MS while RUNNING (each once it has a sample), IMU_STAT every 1 s. */
-static void data_schedule_imu(void)
-{
-    int sample_due = ((LONG)(tx_time_get() - data_next_imu) >= 0);
-    int stat_due = ((LONG)(tx_time_get() - data_next_imu_stat) >= 0);
-
-    if (!sample_due && !stat_due) {
-        return;
-    }
-    imu_get_snapshot(&data_imu);
-    if (sample_due) {
-        data_next_imu += MS_TO_TICKS(IMU_PERIOD_MS);
-        if ((LONG)(tx_time_get() - data_next_imu) >= 0) {
-            data_next_imu = tx_time_get() + MS_TO_TICKS(IMU_PERIOD_MS);     /* fell behind: resync */
-        }
-        if (data_imu.state == IMU_STATE_RUNNING) {
-            if (data_imu.accel_count != 0U) {
-                data_pending |= DATA_BIT(CAN_DATA_IMU_ACCEL);
-            }
-            if (data_imu.lin_count != 0U) {
-                data_pending |= DATA_BIT(CAN_DATA_IMU_LINACC);
-            }
-            if (data_imu.gyro_count != 0U) {
-                data_pending |= DATA_BIT(CAN_DATA_IMU_GYRO);
-            }
-            if (data_imu.quat_count != 0U) {
-                data_pending |= DATA_BIT(CAN_DATA_IMU_QUAT);
-            }
-            g_can_node.imu_groups++;
-        }
-    }
-    if (stat_due) {
-        data_next_imu_stat += MS_TO_TICKS(CAN_DATA_IMU_STAT_MS);
-        data_pending |= DATA_BIT(CAN_DATA_IMU_STAT);
-    }
-}
-#endif
-
-/* Queue the lowest pending frame (HB, POS, VEL, STAT, TIME, then IMU order) if the TX FIFO has room. */
-static void data_send_one(void)
-{
-    uint8_t d[CAN_DATA_DLC];
-
-    if (data_pending == 0U || HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan) == 0U) {
-        return;
-    }
-    for (uint32_t type = 0; type <= DATA_LAST_TYPE; type++) {
-        if ((data_pending & DATA_BIT(type)) != 0U) {
-            data_pending &= ~DATA_BIT(type);
-            data_build(type, d);
-            if (tx_queue(can_data_id(type, CAN_NODE_ID), d) == 0) {
-                g_can_node.data_tx++;
-                if (type == CAN_DATA_HB) {
-                    g_can_node.hb_count++;
-                }
-            } else {
-                g_can_node.data_tx_fail++;
-            }
-            return;
-        }
-    }
 }
 
 static void can_thread_entry(ULONG arg)
@@ -421,20 +382,18 @@ static void can_thread_entry(ULONG arg)
 
     g_can_node.node_id = CAN_NODE_ID;
     next_hb = tx_time_get();                        /* first heartbeat right away */
-    data_last_rmc = g_gps.rmc_count;
-    data_last_group_ms = uptime_ms();
-#if CAN_NODE_IMU
-    data_next_imu = data_next_imu_stat = tx_time_get();
-#endif
     for (;;) {
         uint32_t psr;
 
         wdg_alive(WDG_CAN);
-        data_schedule(&next_hb);
-#if CAN_NODE_IMU
-        data_schedule_imu();
-#endif
+        if ((LONG)(tx_time_get() - next_hb) >= 0) {
+            next_hb += MS_TO_TICKS(CAN_DATA_HB_MS);
+            hb_put();
+        }
         data_send_one();
+        if (listen_applied != listen_count) {
+            listen_apply();
+        }
 
         /* Bus-off: clearing INIT starts the 129 x 11 recessive bit recovery. */
         psr = FDCAN1->PSR;
