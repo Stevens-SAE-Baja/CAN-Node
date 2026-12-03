@@ -391,7 +391,7 @@ def func_info(flat):
         pm = re.search(r"(\w+)\s*$", p2)
         names.append(pm.group(1) if pm and len(p2.split()) > 1 else None)
     ret = re.sub(r"\b(static|inline|extern)\b", "", flat[:m.start()]).strip()
-    return m.group(1), ret, names
+    return m.group(1), ret, names, params
 
 
 def parse_header(path, root, problems):
@@ -545,8 +545,8 @@ def classify_decl(raw, ln, rel, doc, problems):
         info = func_info(head.rstrip("; "))
         if info is None:
             return None
-        name, ret, params = info
-        item.update(kind="function", name=name, params=params, ret=ret)
+        name, ret, params, plist = info
+        item.update(kind="function", name=name, params=params, ret=ret, plist=plist)
         if "{" in raw:                     # a function with a body: show the prototype only
             item["decl"] = strip_docs(raw[:raw.find("{")]).rstrip() + ";"
         return item
@@ -1165,6 +1165,94 @@ def summary_of(it):
     return split_summary(it["doc"]["text"])[0] if it["doc"] else ""
 
 
+def first_sentence(text):
+    t = " ".join(text.split())
+    m = re.match(r"^(.*?[.!?])(\s|$)", t)
+    return m.group(1) if m else t
+
+
+def first_para(lines):
+    """The first plain paragraph of some Markdown lines (no table, list or code)."""
+    para = []
+    in_code = False
+    for ln in lines:
+        if ln.strip().startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or ln.strip().startswith(("|", "- ", "1. ")):
+            if para:
+                break
+            continue
+        if ln.strip():
+            para.append(ln.strip())
+        elif para:
+            break
+    return " ".join(para)
+
+
+def shown_name(it, model):
+    """The name as listed; a struct or enum that shares its name with a function gets its keyword."""
+    return f"{it['kind']} {it['name']}" if it["kind"] in ("struct", "enum") and it["name"] in model["dups"] else it["name"]
+
+
+def is_func(it):
+    return it["kind"] == "function" or (it["kind"] == "macro" and it["params"] is not None)
+
+
+def is_const(it):
+    return (it["kind"] == "macro" and it["params"] is None) or it["kind"] == "variable"
+
+
+def is_type(it):
+    return it["kind"] in ("struct", "enum", "type")
+
+
+def func_text(it, multiline):
+    """The prototype as text; with more than one parameter and multiline, one parameter per line."""
+    ret = it["ret"]
+    sep = "" if ret.endswith("*") or not ret else " "
+    pl = it["plist"]
+    if multiline and len(pl) > 1:
+        return f"{ret}{sep}{it['name']}(\n    " + ",\n    ".join(pl) + ");"
+    return f"{ret}{sep}{it['name']}({', '.join(pl)});"
+
+
+def func_cell(it, ctx):
+    """name(parameters) for a summary table or the index: the name linked, parameter types linked when ours."""
+    ctx.self_id = None
+    if it["kind"] == "function":
+        params = ", ".join(highlight_c(p, ctx) for p in it["plist"])
+    else:
+        params = ", ".join(esc(p) for p in it["params"])
+    return f'<code><a href="#{it["id"]}">{esc(it["name"])}</a>({params})</code>'
+
+
+def jd_table(caption, heads, rows, cls=""):
+    ths = "".join(f'<th scope="col">{h}</th>' for h in heads)
+    return (f'<div class="tablewrap jd {cls}"><table><caption><span>{esc(caption)}</span></caption>'
+            f'<thead><tr>{ths}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+
+
+def const_value(it):
+    if it["kind"] == "variable":
+        return "variable"
+    m = re.match(r"#\s*define\s+\w+\s*(.*)", it["decl"], re.S)
+    v = " ".join((m.group(1) if m else "").replace("\\\n", " ").split())
+    return v if len(v) <= 36 else v[:35] + "…"
+
+
+def entry_list(items, ctx):
+    return item_list(items, ctx)
+
+
+def prevnext(prev, nxt):
+    if not (prev or nxt):
+        return ""
+    a = f'<a class="prev" rel="prev" href="#{prev[0]}"><span>Prev</span> {esc(prev[1])}</a>' if prev else "<span></span>"
+    b = f'<a class="next" rel="next" href="#{nxt[0]}"><span>Next</span> {esc(nxt[1])}</a>' if nxt else "<span></span>"
+    return f'<nav class="prevnext" aria-label="Previous and next page">{a}{b}</nav>'
+
+
 def render_item(it, model):
     ctx = model["ctx"]
     ctx.self_id = it["id"]
@@ -1172,54 +1260,49 @@ def render_item(it, model):
     doc = it["doc"] or {"text": [], "params": [], "ret": None, "notes": [], "codes": [], "see": [], "line": it["line"]}
     summary, rest = split_summary(doc["text"])
     line = doc["line"]
+    sig = func_text(it, True) if it["kind"] == "function" else it["decl"]
     o = [f'<section class="entry" id="{it["id"]}">',
-         f'<h2><code class="nm">{esc(it["name"])}</code><span class="kind">{it["kind"]}</span>'
-         f'<a class="self" href="#{it["id"]}" aria-label="Link to {attr(it["name"])}">#</a></h2>',
-         f'<div class="codeblock sig"><pre tabindex="0"><code>{highlight_c(it["decl"], ctx)}</code></pre></div>']
+         f'<h3><code class="nm">{esc(it["name"])}</code>'
+         f'<a class="self" href="#{it["id"]}" aria-label="Link to {attr(it["name"])}">#</a></h3>',
+         f'<pre class="sig" tabindex="0"><code>{highlight_c(sig, ctx)}</code></pre>']
     if summary:
         o.append(f'<p class="sum">{inline(summary, ctx, line)}</p>')
     if rest:
-        o.append(f'<div class="details">{md_html(rest, line, ctx)}</div>')
+        o.append(f'<div class="details-text">{md_html(rest, line, ctx)}</div>')
     if it["members"]:
         is_enum = it["kind"] == "enum"
         rows = []
         for m in it["members"]:
             rid = f' id="{m["id"]}"' if m["id"] else ""
             second = esc(m["type"]) if is_enum else highlight_c(m["type"], ctx)
-            rows.append(f'<tr{rid}><td><code>{esc(m["name"])}</code></td><td><code>{second}</code></td>'
+            rows.append(f'<tr{rid}><th scope="row"><code>{esc(m["name"])}</code></th><td><code>{second}</code></td>'
                         f'<td>{inline(m["doc"] or "", ctx, m["line"])}</td></tr>')
-        heads = ("Values", "Name", "Value") if is_enum else ("Members", "Name", "Type")
-        o.append(f'<h3>{heads[0]}</h3><div class="tablewrap"><table><thead><tr><th scope="col">{heads[1]}</th>'
-                 f'<th scope="col">{heads[2]}</th><th scope="col">Meaning</th></tr></thead><tbody>{"".join(rows)}'
-                 "</tbody></table></div>")
+        heads = ("Enum Constants", "Enum Constant", "Value") if is_enum else ("Fields", "Field", "Type")
+        o.append(jd_table(heads[0], [heads[1], heads[2], "Description"], rows, "members"))
+    dl = []
     if doc["params"]:
-        rows = "".join(f'<tr><td><code>{esc(p["name"])}</code>'
-                       f'{"<span class=dir>" + esc(p["dir"]) + "</span>" if p["dir"] else ""}</td>'
-                       f'<td>{inline(p["text"], ctx, p["line"])}</td></tr>' for p in doc["params"])
-        o.append('<h3>Parameters</h3><div class="tablewrap"><table class="params"><thead><tr><th scope="col">Name'
-                 f'</th><th scope="col">Meaning</th></tr></thead><tbody>{rows}</tbody></table></div>')
+        dd = "".join(f'<dd><code>{esc(p["name"])}</code>{" <span class=dir>[" + esc(p["dir"]) + "]</span>" if p["dir"] else ""}'
+                     f' - {inline(p["text"], ctx, p["line"])}</dd>' for p in doc["params"])
+        dl.append(f"<dt>Parameters:</dt>{dd}")
     if doc["ret"]:
-        o.append(f'<h3>Returns</h3><p>{inline(doc["ret"]["text"], ctx, doc["ret"]["line"])}</p>')
-    for nt in doc["notes"]:
-        o.append(f'<p class="note"><strong>Note.</strong> {inline(nt["text"], ctx, nt["line"])}</p>')
-    for c in [c for c in doc["codes"] if not c["inline"]]:
-        o.append("<h3>Example</h3>" + code_block(c["code"], "c", ctx, "example"))
+        dl.append(f'<dt>Returns:</dt><dd>{inline(doc["ret"]["text"], ctx, doc["ret"]["line"])}</dd>')
+    if doc["notes"]:
+        dl.append("<dt>Note:</dt>" + "".join(f'<dd>{inline(n["text"], ctx, n["line"])}</dd>' for n in doc["notes"]))
+    ex = [c for c in doc["codes"] if not c["inline"]]
+    if ex:
+        dl.append("<dt>Example:</dt>" + "".join(f"<dd>{code_block(c['code'], 'c', ctx, 'example')}</dd>" for c in ex))
     used = model["used"].get(it["id"], [])
     if used:
-        links = ", ".join(f'<a href="#{a["id"]}">{esc(a["name"])}</a>' for a in used)
-        o.append(f'<p class="used"><strong>Used in</strong> {links}</p>')
+        dl.append("<dt>Used in:</dt><dd>" + ", ".join(f'<a href="#{a["id"]}">{esc(a["name"])}</a>' for a in used) + "</dd>")
     see = [nm for sv in doc["see"] for nm in sv["names"] if nm in ctx.names]
     if see:
-        o.append('<p class="see"><strong>See also</strong> ' + ", ".join(
-            f'<a class="xr" href="#{ctx.names[nm][0]}"><code>{esc(nm)}</code></a>' for nm in see) + "</p>")
+        dl.append("<dt>See Also:</dt><dd>" + ", ".join(
+            f'<a class="xr" href="#{ctx.names[nm][0]}"><code>{esc(nm)}</code></a>' for nm in see) + "</dd>")
+    if dl:
+        o.append(f'<dl class="notes">{"".join(dl)}</dl>')
     o.append("</section>")
     ctx.self_id = None
     return "\n".join(o)
-
-
-def shown_name(it, model):
-    """The name as listed; a struct or enum that shares its name with a function gets its keyword."""
-    return f"{it['kind']} {it['name']}" if it["kind"] in ("struct", "enum") and it["name"] in model["dups"] else it["name"]
 
 
 def item_list(items, ctx):
@@ -1231,81 +1314,174 @@ def item_list(items, ctx):
     return f'<ul class="glance-list">{"".join(lis)}</ul>'
 
 
+def group_order(model):
+    return [g for h in model["headers"] for g in h["groups"]]
+
+
 def render_group_page(g, model):
     ctx = model["ctx"]
-    ctx.path = g["header"]
-    o = [f'<article class="page" id="{g["page"]}">',
-         f'<p class="crumb"><a href="#{g["section"]}">{SECTIONS[g["section"]]}</a> &middot; '
-         f'<code>{esc(Path(g["header"]).name)}</code></p>', f"<h1>{esc(g['title'])}</h1>"]
+    ctx.path, ctx.self_id = g["header"], None
+    items = g["items"]
+    parts = [("Type", [i for i in items if is_type(i)]), ("Constant", [i for i in items if is_const(i)]),
+             ("Function", [i for i in items if is_func(i)])]
+    pg = g["page"]
+    sub = ['<span class="sn-lab">Summary:</span>']
+    for lab, its in parts:
+        sub.append(f'<a href="#{pg}-{lab.lower()}-summary">{lab}</a>' if its else f"<span>{lab}</span>")
+        sub.append('<span class="sn-sep" aria-hidden="true">|</span>')
+    sub.pop()
+    sub.append('<span class="sn-gap"></span><span class="sn-lab">Detail:</span>')
+    for lab, its in parts:
+        sub.append(f'<a href="#{pg}-{lab.lower()}-details">{lab}</a>' if its else f"<span>{lab}</span>")
+        sub.append('<span class="sn-sep" aria-hidden="true">|</span>')
+    sub.pop()
+    hname = Path(g["header"]).name
+    order = group_order(model)
+    k = order.index(g)
+    o = [f'<article class="page" id="{pg}">', f'<div class="subnav-src" hidden>{"".join(sub)}</div>',
+         f'<p class="crumb"><a href="#{g["section"]}">{SECTIONS[g["section"]]}</a> &rsaquo; '
+         f'<code>#include "{esc(hname)}"</code></p>',
+         f'<h1><span class="kicker">Group</span> {esc(g["title"])}</h1>']
     if g["text"]:
         o.append(f'<div class="prose intro">{md_html(g["text"], g["line"], ctx)}</div>')
-    o.append('<nav class="toc" aria-label="In this group">' + item_list(g["items"], ctx) + "</nav>")
-    o += [render_item(it, model) for it in g["items"]]
+    for lab, its in parts:
+        if not its:
+            continue
+        rows = []
+        for it in its:
+            s = summary_of(it)
+            desc = inline(s, ctx, 0) if s else ""
+            if lab == "Type":
+                first = esc(it["kind"] if it["kind"] != "type" else "typedef")
+                name = f'<code><a href="#{it["id"]}">{esc(it["name"])}</a></code>'
+            elif lab == "Constant":
+                first = f"<code>{esc(const_value(it))}</code>"
+                name = f'<code><a href="#{it["id"]}">{esc(it["name"])}</a></code>'
+            else:
+                first = f"<code>{highlight_c(it['ret'], ctx)}</code>" if it["kind"] == "function" else "<code>macro</code>"
+                name = func_cell(it, ctx)
+            rows.append(f'<tr><td class="first">{first}</td><th scope="row">{name}</th><td>{desc}</td></tr>')
+        heads = {"Type": ("Kind", "Type"), "Constant": ("Value", "Constant"), "Function": ("Return type", "Function")}[lab]
+        o.append(f'<section class="summary" id="{pg}-{lab.lower()}-summary"><h2 class="sr">{lab} Summary</h2>'
+                 + jd_table(f"{lab} Summary", [heads[0], heads[1], "Description"], rows) + "</section>")
+    for lab, its in parts:
+        if its:
+            o.append(f'<section class="details" id="{pg}-{lab.lower()}-details"><h2 class="band-h">{lab} Details</h2>'
+                     + "\n".join(render_item(i, model) for i in its) + "</section>")
+    o.append(prevnext((order[k - 1]["page"], order[k - 1]["title"]) if k else None,
+                      (order[k + 1]["page"], order[k + 1]["title"]) if k + 1 < len(order) else None))
     o.append("</article>")
+    return "\n".join(o)
+
+
+def package_tables(heads, model, h2=True):
+    ctx = model["ctx"]
+    o = []
+    for h in heads:
+        ctx.path, ctx.self_id = h["path"], None
+        name = Path(h["path"]).name
+        o.append(f'<section class="pkg"><h2 class="band-h">Package <code>{esc(name)}</code></h2>')
+        if h["summary"]:
+            o.append(f'<p class="sum">{inline(h["summary"], ctx, 1)}</p>')
+        rows = []
+        for g in h["groups"]:
+            d = first_sentence(split_summary(g["text"])[0]) if g["text"] else ""
+            rows.append(f'<tr><th scope="row"><a href="#{g["page"]}">{esc(g["title"])}</a></th>'
+                        f'<td>{inline(d, ctx, g["line"]) if d else ""}</td></tr>')
+        o.append(jd_table(f"Groups in {name}", ["Group", "Description"], rows))
+        o.append("</section>")
     return "\n".join(o)
 
 
 def render_section_page(sec, model):
     ctx = model["ctx"]
-    o = [f'<article class="page" id="{sec}">', f"<h1>{SECTIONS[sec]}</h1>"]
-    heads = [h for h in model["headers"] if section_of(h["path"]) == sec]
-    for h in heads:
-        ctx.path = h["path"]
-        o.append(f'<section class="head"><h2><code>{esc(Path(h["path"]).name)}</code></h2>')
-        if h["summary"]:
-            o.append(f'<p class="sum">{inline(h["summary"], ctx, 1)}</p>')
-        if h["intro"]:
-            o.append(f'<div class="prose">{md_html(h["intro"], 1, ctx)}</div>')
-        for g in h["groups"]:
-            o.append(f'<h3><a href="#{g["page"]}">{esc(g["title"])}</a></h3>' + item_list(g["items"], ctx))
-        o.append("</section>")
-    if not heads:
-        o.append("<p>Nothing documented here yet.</p>")
+    if sec == "api":
+        heads, title = model["headers"], "API"
+        lead = ('Every function, type and constant you can use in an app. A header is a package here and a group is '
+                'one topic inside it. Start with <a href="#api-app">the functions you write</a> or search.')
+        lead = f'<p class="lead">{lead}</p>' if "api-app" in {g["page"] for g in group_order(model)} else \
+            '<p class="lead">Every function, type and constant you can use in an app, by header and group.</p>'
+    else:
+        heads, title = [h for h in model["headers"] if section_of(h["path"]) == sec], SECTIONS[sec]
+        lead = ""
+    o = [f'<article class="page" id="{sec}">', f"<h1>{title}</h1>", lead]
+    o.append(package_tables(heads, model) if heads else "<p>Nothing documented here yet.</p>")
     o.append("</article>")
     return "\n".join(o)
 
 
-def render_example(a, model):
+def render_example(a, model, prev=None, nxt=None):
     ctx = model["ctx"]
     ctx.path, ctx.self_id = a["path"], None
     o = [f'<article class="page" id="{a["id"]}">', '<p class="crumb"><a href="#examples">Examples</a></p>',
-         f"<h1><code>{esc(a['name'])}</code></h1>"]
+         f'<h1><span class="kicker">Example</span> <code>{esc(a["name"])}</code></h1>']
     if a["summary"]:
         o.append(f'<p class="sum">{inline(a["summary"], ctx, 1)}</p>')
     if a["desc"]:
         o.append(f'<div class="prose">{md_html(a["desc"], 1, ctx)}</div>')
-    o.append("<h2>Run it</h2>" + code_block(f"./node sim {a['name']}", "sh", ctx, "shell"))
+    o.append('<h2 class="band-h">Run it</h2>' + code_block(f"./node sim {a['name']}", "sh", ctx, "shell"))
     if a["calls"]:
         by_name = {x["name"]: x for x in model["items"] if x["kind"] in ("function", "macro")}
-        o.append("<h2>API calls it uses</h2>" + item_list([by_name[w] for w in a["calls"]], ctx))
-    o.append("<h2>Source</h2>")
+        rows = []
+        for w in a["calls"]:
+            it = by_name[w]
+            rows.append(f'<tr><th scope="row">{func_cell(it, ctx)}</th><td>{inline(summary_of(it), ctx, 0)}</td></tr>')
+        o.append('<h2 class="band-h">API calls it uses</h2>' + jd_table("Functions used", ["Function", "Description"], rows))
+    o.append('<h2 class="band-h">Source</h2>')
     for fname, src in a["files"]:
         lang = "c" if fname.endswith((".c", ".h")) else ("cmake" if fname.endswith(".cmake") else "text")
         o.append(code_block(src.rstrip("\n"), lang, ctx, fname))
+    o.append(prevnext(prev, nxt))
     o.append("</article>")
     return "\n".join(o)
 
 
 def render_examples_page(model):
     ctx = model["ctx"]
-    lis = "".join(f'<li><a href="#{a["id"]}"><code>{esc(a["name"])}</code></a>'
-                  f'<span>{inline(a["summary"], ctx, 0, link=False)}</span></li>' for a in model["apps"])
-    return ('<article class="page" id="examples"><h1>Examples</h1><p class="sum">Complete apps you can copy. Each one '
-            f'runs in the simulator with <code>./node sim &lt;app&gt;</code>.</p><ul class="glance-list">{lis}</ul>'
-            "</article>")
+    rows = [f'<tr><th scope="row"><a href="#{a["id"]}"><code>{esc(a["name"])}</code></a></th>'
+            f'<td>{inline(a["summary"], ctx, 0)}</td></tr>' for a in model["apps"]]
+    return ('<article class="page" id="examples"><h1>Examples</h1><p class="lead">Complete apps you can copy. Each one '
+            'runs in the simulator with <code>./node sim &lt;app&gt;</code>.</p>'
+            + jd_table("Examples", ["Example", "Description"], rows) + "</article>")
 
 
-def render_guide_page(sec, model):
+def render_guide_page(sec, model, prev=None, nxt=None):
     ctx = model["ctx"]
     ctx.path, ctx.self_id = "GUIDE.md", None
-    o = [f'<article class="page" id="{sec["id"]}">', '<p class="crumb"><a href="#home">Guide</a></p>',
+    o = [f'<article class="page" id="{sec["id"]}">', '<p class="crumb"><a href="#guide">Guide</a></p>',
          f'<h1>{inline(sec["raw"], ctx, sec["line"], link=False)}</h1>']
     if any(x.strip() for x in sec["lines"]):
         o.append(f'<div class="prose">{md_html(sec["lines"], sec["line"] + 1, ctx)}</div>')
     for sub in sec["subs"]:
-        o.append(f'<section class="sub" id="{sub["id"]}"><h2>{inline(sub["raw"], ctx, sub["line"], link=False)}'
+        o.append(f'<section class="sub" id="{sub["id"]}"><h2 class="band-h">{inline(sub["raw"], ctx, sub["line"], link=False)}'
                  f'<a class="self" href="#{sub["id"]}" aria-label="Link to this section">#</a></h2>'
                  f'<div class="prose">{md_html(sub["lines"], sub["line"] + 1, ctx)}</div></section>')
+    o.append(prevnext(prev, nxt))
+    o.append("</article>")
+    return "\n".join(o)
+
+
+def guide_rows(model):
+    ctx = model["ctx"]
+    ctx.path, ctx.self_id = "GUIDE.md", None
+    rows = []
+    for s in model["guide"]["sections"]:
+        d = first_sentence(first_para(s["lines"]))
+        if len(d) > 170:
+            d = d[:169] + "…"
+        rows.append(f'<tr><th scope="row"><a href="#{s["id"]}">{inline(s["raw"], ctx, s["line"], link=False)}</a></th>'
+                    f'<td>{inline(d, ctx, s["line"], link=False) if d else ""}</td></tr>')
+    return rows
+
+
+def render_guide_home(model):
+    ctx = model["ctx"]
+    ctx.path, ctx.self_id = "GUIDE.md", None
+    g = model["guide"]
+    o = ['<article class="page" id="guide"><h1>Guide</h1>']
+    if any(x.strip() for x in g["intro"]):
+        o.append(f'<div class="prose">{md_html(g["intro"], g["intro_line"], ctx)}</div>')
+    o.append(jd_table("Guide pages", ["Page", "Description"], guide_rows(model)))
     o.append("</article>")
     return "\n".join(o)
 
@@ -1348,54 +1524,145 @@ def tasks(model):
 def render_home(model):
     ctx = model["ctx"]
     ctx.path, ctx.self_id = "GUIDE.md", None
-    g = model["guide"]
-    o = ['<article class="page" id="home">', '<section class="hero"><h1>CAN node docs</h1>'
-         '<p class="lead">Search the API, the guide and the example apps.</p>'
-         '<div class="search hero-search" data-search="home"></div></section>',
-         '<section class="tasks"><h2>I want to&hellip;</h2><ul class="task-list">']
+    o = ['<article class="page" id="home"><h1>CAN node API documentation</h1>',
+         '<p class="lead">Write a small C program for the CAN node. This is the reference for every call the node gives '
+         'you, the guide that explains how to use them, and the example apps you can copy. Type in the search box '
+         'above to find a function, a message or a topic.</p>',
+         '<section class="tasks"><h2 class="band-h">I want to&hellip;</h2><ul class="task-list">']
     for label, ts in tasks(model):
         alts = "".join(f'<a href="#{i}">{esc(t)}</a>' for i, t in ts[1:])
         o.append(f'<li><a class="task" href="#{ts[0][0]}">{esc(label)}</a>'
-                 f'{"<span class=alts>also " + alts + "</span>" if alts else ""}</li>')
-    o.append('</ul></section><section class="glance"><h2>The API at a glance</h2>')
-    for sec in ("api", "drivers", "simulator"):
-        groups = [gr for h in model["headers"] if section_of(h["path"]) == sec for gr in h["groups"]]
-        if not groups:
-            continue
-        o.append(f'<h3 class="glance-sec"><a href="#{sec}">{SECTIONS[sec]}</a></h3><div class="glance-grid">')
-        for gr in groups:
-            o.append(f'<div class="glance-grp"><h4><a href="#{gr["page"]}">{esc(gr["title"])}</a></h4>'
-                     f'{item_list(gr["items"], ctx)}</div>')
-        o.append("</div>")
-    o.append("</section>")
-    if any(x.strip() for x in g["intro"]):
-        o.append('<section class="start"><h2>About this guide</h2><div class="prose">'
-                 f'{md_html(g["intro"], g["intro_line"], ctx)}</div></section>')
+                 f'{"<span class=alts>" + alts + "</span>" if alts else ""}</li>')
+    o.append("</ul></section>")
+    o.append(package_tables(model["headers"], model))
+    o.append('<section class="pkg"><h2 class="band-h">Guide</h2>' + jd_table("Guide pages", ["Page", "Description"],
+                                                                               guide_rows(model)) + "</section>")
+    ctx.path = ""
+    rows = [f'<tr><th scope="row"><a href="#{a["id"]}"><code>{esc(a["name"])}</code></a></th>'
+            f'<td>{inline(a["summary"], ctx, 0)}</td></tr>' for a in model["apps"]]
+    o.append('<section class="pkg"><h2 class="band-h">Examples</h2>' + jd_table("Example apps", ["Example", "Description"],
+                                                                                 rows) + "</section>")
     o.append("</article>")
     return "\n".join(o)
 
 
 def render_nav(model):
     ctx = model["ctx"]
-    o = ['<div class="nav-sec"><a class="nav-h" href="#home" data-page="home">Guide</a><ul>']
+    o = ['<p class="nav-title" data-tab="guide">All Pages</p>',
+         '<div class="nav-sec" data-tab="guide"><a class="nav-h" href="#guide" data-page="guide">Guide</a><ul>']
     for sec in model["guide"]["sections"]:
         o.append(f'<li><a href="#{sec["id"]}" data-page="{sec["id"]}">{inline(sec["raw"], ctx, 0, False)}</a></li>')
     o.append("</ul></div>")
+    o.append('<p class="nav-title" data-tab="api">All Groups</p>')
     for key in ("api", "drivers", "simulator"):
         groups = [gr for h in model["headers"] if section_of(h["path"]) == key for gr in h["groups"]]
         if not groups and key != "api":
             continue
-        o.append(f'<div class="nav-sec"><a class="nav-h" href="#{key}" data-page="{key}">{SECTIONS[key]}</a><ul>')
+        o.append(f'<div class="nav-sec" data-tab="api"><a class="nav-h" href="#{key}" data-page="{key}">{SECTIONS[key]}</a><ul>')
         for gr in groups:
             fns = "".join(f'<li><a href="#{it["id"]}">{esc(shown_name(it, model))}</a></li>' for it in gr["items"])
             o.append(f'<li class="grp"><a href="#{gr["page"]}" data-page="{gr["page"]}">{esc(gr["title"])}</a>'
                      f'<ul class="fns">{fns}</ul></li>')
         o.append("</ul></div>")
-    o.append('<div class="nav-sec"><a class="nav-h" href="#examples" data-page="examples">Examples</a><ul>')
+    o.append('<p class="nav-title" data-tab="examples">All Examples</p>'
+             '<div class="nav-sec" data-tab="examples"><a class="nav-h" href="#examples" data-page="examples">Examples</a><ul>')
     for a in model["apps"]:
         o.append(f'<li><a href="#{a["id"]}" data-page="{a["id"]}">{esc(a["name"])}</a></li>')
     o.append("</ul></div>")
     return "\n".join(o)
+
+
+def render_index_page(model):
+    ctx = model["ctx"]
+    ctx.self_id = None
+    gtitle = {g["id"]: g for h in model["headers"] for g in h["groups"]}
+    ents = []   # (name, html of the name, label, where, summary html, id)
+
+    def add(name, namehtml, label, where, summ):
+        ents.append((name, namehtml, label, where, summ))
+
+    for h in model["headers"]:
+        for g in h["groups"]:
+            add(g["title"], f'<a href="#{g["page"]}">{esc(g["title"])}</a>', "Group", f"package <code>{esc(Path(h['path']).name)}</code>",
+                inline(first_sentence(split_summary(g["text"])[0]), ctx, 0, link=False) if g["text"] else "")
+    for it in model["items"]:
+        g = gtitle.get(it["group"])
+        where = f'<a href="#{g["page"]}">{esc(g["title"])}</a>' if g else ""
+        summ = inline(summary_of(it), ctx, 0, link=False)
+        if is_func(it):
+            add(it["name"], func_cell(it, ctx), "Function", where, summ)
+        else:
+            lab = "Constant" if is_const(it) else "Type"
+            add(it["name"], f'<code><a href="#{it["id"]}">{esc(it["name"])}</a></code>', lab, where, summ)
+        for m in it["members"]:
+            lab = "Enum constant" if it["kind"] == "enum" else "Field"
+            kw = "enum" if it["kind"] == "enum" else "struct"
+            add(m["name"], f'<code><a href="#{m["id"] or it["id"]}">{esc(m["name"])}</a></code>', lab,
+                f'{kw} <a href="#{it["id"]}"><code>{esc(it["name"])}</code></a>', inline(m["doc"] or "", ctx, 0, link=False))
+    ents.sort(key=lambda e: (e[0].lower(), e[0]))
+    by = {}
+    for e in ents:
+        c = next((ch for ch in e[0].upper() if ch.isalnum()), "#")
+        by.setdefault(c if c.isalpha() else "#", []).append(e)
+    letters = sorted(by)
+    bar = " ".join(f'<a href="#index-{slug_id(c) or "other"}">{c}</a>' for c in letters)
+    o = ['<article class="page" id="index"><h1>Index</h1>', f'<nav class="letters" aria-label="Letters">{bar}</nav>']
+    for c in letters:
+        lid = slug_id(c) or "other"
+        o.append(f'<section class="idx" id="index-{lid}"><h2 class="band-h">{c}</h2>')
+        cur, opened = None, False
+        for name, nh, lab, where, summ in by[c]:
+            parts = name.lower().split("_")
+            key = "_".join(parts[:2]) if c == "N" and parts[0] == "node" and len(parts) >= 3 else ""
+            if c == "N" and (key != cur or not opened):
+                if opened:
+                    o.append("</dl>")
+                if key:
+                    o.append(f'<h3 id="index-n-{slug_id(key)}">{esc(key)}</h3>')
+                o.append('<dl class="idx-list">')
+                cur, opened = key, True
+            elif not opened:
+                o.append('<dl class="idx-list">')
+                opened = True
+            o.append(f'<dt>{nh} - {lab}{" in " + where if where else ""}</dt><dd>{summ}</dd>')
+        if opened:
+            o.append("</dl>")
+        o.append("</section>")
+    o.append("</article>")
+    return "\n".join(o)
+
+
+def render_help_page(model):
+    return """<article class="page" id="help"><h1>Help</h1>
+<div class="prose">
+<h2 class="band-h">How these pages are organised</h2>
+<p>The <strong>Overview</strong> lists everything. <strong>API</strong> is the reference: each header is a package, and
+each group in it (I2C, Pins, ...) is one page with a summary of its types, constants and functions, then the details.
+<strong>Guide</strong> explains how to write an app, one page per topic. <strong>Examples</strong> are complete apps with
+their source. <strong>Index</strong> lists every name, A to Z.</p>
+<p>The left column lists the pages of the current part. On a phone it hides behind the Menu button. On an API page
+the thin row under the bar jumps to the summary or the details of the types, constants and functions.</p>
+<h2 class="band-h">Search</h2>
+<p>The search box is at the right of the bar and searches everything on the page: function names, descriptions,
+parameters, the guide (also the log messages in its tables) and the examples. Type a few words; all of them must match,
+and a word can be the start of a longer one. A wrong letter in a long word is forgiven. If you paste a log line and no
+page has all its words, the closest pages are shown.</p>
+<table class="jd keys"><caption><span>Keys</span></caption><thead><tr><th scope="col">Key</th><th scope="col">Does</th></tr></thead><tbody>
+<tr><th scope="row"><kbd>/</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd></th><td>Jump to the search box.</td></tr>
+<tr><th scope="row"><kbd>&darr;</kbd> <kbd>&uarr;</kbd></th><td>Move through the results.</td></tr>
+<tr><th scope="row"><kbd>Enter</kbd></th><td>Open the selected result.</td></tr>
+<tr><th scope="row"><kbd>Esc</kbd></th><td>Close the results.</td></tr>
+</tbody></table>
+<h2 class="band-h">Build these docs</h2>
+<p>Run <code>./node docs</code> in the repository. It writes <code>build/docs/index.html</code>, one file that works
+offline, and opens it. <code>./node docs --no-open</code> only builds. <code>./node check</code> also checks the doc
+comments and compiles every example in them.</p>
+<h2 class="band-h">Where the text comes from</h2>
+<p>The API pages are made from the doc comments in the headers (<code>harness/Inc/node_api.h</code>,
+<code>harness/sim/sim.h</code> and <code>drivers/&lt;name&gt;/&lt;name&gt;.h</code>). The guide is <code>GUIDE.md</code>. The
+example pages show the files in <code>apps/starter</code>, <code>apps/examples</code> and <code>apps/telemetry_node</code>.
+To change a page, change that source and build again.</p>
+</div></article>"""
 
 
 def build_index(model):
@@ -1454,11 +1721,21 @@ def build(root=DEFAULT_ROOT):
     for sec in ("api", "drivers", "simulator"):
         if sec == "api" or any(section_of(h["path"]) == sec for h in model["headers"]):
             pages.append(render_section_page(sec, model))
-    for h in model["headers"]:
-        pages += [render_group_page(g, model) for g in h["groups"]]
-    pages += [render_guide_page(s, model) for s in model["guide"]["sections"]]
+    pages += [render_group_page(g, model) for h in model["headers"] for g in h["groups"]]
+    pages.append(render_guide_home(model))
+    secs = model["guide"]["sections"]
+    for k, sec in enumerate(secs):
+        prev = (secs[k - 1]["id"], secs[k - 1]["title"]) if k else ("guide", "Guide")
+        nxt = (secs[k + 1]["id"], secs[k + 1]["title"]) if k + 1 < len(secs) else None
+        pages.append(render_guide_page(sec, model, prev, nxt))
     pages.append(render_examples_page(model))
-    pages += [render_example(a, model) for a in model["apps"]]
+    apps = model["apps"]
+    for k, a in enumerate(apps):
+        prev = (apps[k - 1]["id"], apps[k - 1]["name"]) if k else ("examples", "Examples")
+        nxt = (apps[k + 1]["id"], apps[k + 1]["name"]) if k + 1 < len(apps) else None
+        pages.append(render_example(a, model, prev, nxt))
+    pages.append(render_index_page(model))
+    pages.append(render_help_page(model))
     nav = render_nav(model)
     index = build_index(model)
     problems = list(dict.fromkeys(ctx.problems + check_docs(model)))

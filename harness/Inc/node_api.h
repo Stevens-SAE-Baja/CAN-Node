@@ -848,7 +848,7 @@ bool node_i2c_write(uint8_t addr, const uint8_t *data, size_t len);
  * registers use node_i2c_read_regs(). It blocks until the bytes have arrived (same times as node_i2c_write()).
  *
  * @param addr  7-bit address, 0x00..0x7F.
- * @param data  Buffer that gets `len` bytes.
+ * @param[out] data  Buffer that gets `len` bytes.
  * @param len   Number of bytes to read, 1..65535. 0 is refused (it returns false): to check whether a device
  *              answers, use node_i2c_write() with `len` 0.
  * @return true if all bytes were read; false if node_i2c_begin() was not called, `addr` is out of range, `len` is 0
@@ -893,7 +893,7 @@ bool node_i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t value);
  *
  * @param addr       7-bit address, 0x00..0x7F.
  * @param first_reg  Register number (8 bits) of the first byte, 0..255.
- * @param data       Buffer that gets `len` bytes.
+ * @param[out] data  Buffer that gets `len` bytes.
  * @param len        Number of bytes, 1..65535. 0 is refused (it returns false).
  * @return true if all bytes were read; false if node_i2c_begin() was not called, `addr` is out of range, `len` is 0 or
  *         too big, no device answers, or the bus failed. Ask node_i2c_last_error(). The buffer holds no valid data
