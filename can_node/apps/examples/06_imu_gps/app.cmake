@@ -1,4 +1,0 @@
-set(APP_NODE_ID 0)
-set(APP_USE_GPS ON)
-set(APP_USE_IMU ON)
-set(APP_LOOP_MS 10)
