@@ -10,9 +10,9 @@ sensors -> CAN node(s) --CAN 500k--> vehicle ECU (see the ECU repo: Stevens-SAE-
 The nodes only talk CAN. The vehicle ECU, the base station and the dashboard are in the ECU repo
 (`git@github.com:Stevens-SAE-Baja/ECU.git`).
 
-The harness has not been run on hardware yet. Expect to find bugs, and tell the firmware lead. The GPS and IMU drivers
-were proven on hardware only in their old form, inside the base firmware. As user-level drivers they have run only in
-the simulator so far.
+On 2026-12-02 `telemetry_node` ran on a real node: channels, the GPS and IMU drivers and an over-the-air update worked.
+Some parts have only run in the simulator so far; the list is in
+[What has been tested on hardware](GUIDE.md#what-has-been-tested-on-hardware).
 
 ## Quick start
 
@@ -30,14 +30,17 @@ sudo apt install gcc-arm-none-eabi cmake gcc python3
 ./node build <app>                   # build the firmware for the board
 ./node flash <app> [--no-power]      # build, then program the board through a Black Magic Probe
 ./node log [--once]                  # show what the app logged (node_log) through the probe
+./node docs [--no-open]              # build the searchable docs (guide, every API call, drivers, examples) and open them offline
 ./node check                         # test everything: host tests, sim and board build of every app, no warnings allowed
 ```
 
 The simulator needs only `gcc` and `python3`. Building needs `arm-none-eabi-gcc` and `cmake`. Flashing needs a Black
 Magic Probe on the board's SWD header.
 
-Read `GUIDE.md` to write an app. It covers the three functions an app has, recipes, channels (how an app sends its data
-to the vehicle), pins, drivers (ready-made and your own), background tasks, the rules, LED codes and troubleshooting.
+Read `GUIDE.md` to write an app, or run `./node docs` for the same guide with a search box and the reference of every
+API call. The guide has a first-sensor tutorial, a table for people who come from Arduino, the three functions an app
+has, recipes, channels (how an app sends its data to the vehicle), pins, drivers (ready-made and your own), testing
+without a board, background tasks, timing, the rules, LED codes, every log message and troubleshooting.
 
 The firmware gives an app buses and pins (I2C, SPI, UART, pulse counters, GPIO, CAN). It knows no sensors. The GPS
 receiver and the IMU are drivers in `drivers`: user-level code that an app lists in `app.cmake`
@@ -50,7 +53,7 @@ Suggested workflow: one git branch per app, and run `./node check` before you op
 | Path | What |
 |---|---|
 | `node` | The command line tool (Python 3, standard library only) |
-| `GUIDE.md` | How to write an app |
+| `GUIDE.md` | How to write an app (concepts, tutorial, log messages). The reference of each call is in the headers |
 | `apps/` | Apps: `starter` (template), `telemetry_node` (default), `examples/01_blink` .. `07_spi_thermocouple` |
 | `drivers/` | Ready-made sensor drivers, user-level code that uses only `node_api.h`: `gps/` (MTK3339 on the UART), `bno086/` (IMU on I2C). `sim_device.c` in each is the simulated chip, never built into the firmware |
 | `harness/` | `Inc/node_api.h`: the whole API. `Src/`: the layer between apps and the board (`node_board.c` thread and CAN receive, `node_pins.c` pins, counters and SPI, `node_bus.c` I2C and UART, `node_common.c` log and the channel registry, `node_sched.c` which CAN frame goes next, `node_fault.c`); `sim/`: the PC simulator and host tests |
@@ -59,11 +62,43 @@ Suggested workflow: one git branch per app, and run `./node check` before you op
 | `CMakeLists.txt`, `STM32H503xx_FLASH.ld` | Build and linker script |
 | `common/` | The CAN contract (see below): `Inc/can_proto.h`, `Inc/can_channels.h`, `Inc/std_channels.h` (well-known channel names), `Src/can_channels.c` (channel descriptions and value packing), `test/` (host test, `common/test/run.sh`) |
 | `cmake/` | `stm32h5_threadx.cmake` (ThreadX + HAL libraries, link, .hex/.bin, `flash`), `arm-none-eabi.cmake` |
-| `tools/` | `bmp_flash.py` (probe flasher, used by `node` and the `flash` target), `ota.py` (signing and pushing node images) |
+| `tools/` | `bmp_flash.py` (probe flasher, used by `node` and the `flash` target), `ota.py` (signing and pushing node images), `docs.py` and `docs_template.html` (build `./node docs`: they read GUIDE.md and the doc comments in the headers and write one offline HTML file, `build/docs/index.html`) |
 | `keys/` | `ota_signing_pub.pem`; the private signing key is git-ignored |
 | `third_party/` | Submodules: ThreadX, CMSIS core, cmsis-device-h5, stm32h5xx HAL |
 
 Hardware schematics are kept separately from this repo.
+
+## Documenting the API
+
+`./node docs` is generated from `GUIDE.md` and from the doc comments in `harness/Inc/node_api.h`, `harness/sim/sim.h` and
+`drivers/<name>/<name>.h`. VS Code shows the same comments when you hover over a call. If you add or change a call, write
+its comment in this format (a small subset of Doxygen):
+
+```c
+/**
+ * Read registers of an I2C device.
+ *
+ * Details in paragraphs or "- " lists. Inline `backticks` are code; names like node_i2c_begin() link by themselves.
+ *
+ * @param addr       7-bit address, 0x00..0x7F.
+ * @param[out] data  Filled with len bytes.
+ * @return true if ...; false if ... (what to do).
+ * @note One caveat.
+ * @code
+ * uint8_t who;
+ * if (node_i2c_read_regs(0x68, 0x75, &who, 1)) { node_log("id 0x%02x", (unsigned)who); }
+ * @endcode
+ * @see node_i2c_begin, node_i2c_last_error
+ */
+```
+
+The first paragraph is the one-sentence summary. Tags go in this order: text, `@param`, `@return`, `@note`, `@code`,
+`@see`. Struct members and enum values take a trailing `/**< text */`. A header starts with `/** @file ... */`, and related
+calls are grouped with `@defgroup id Title` ... `@{` ... `@}`. A plain `/* */` comment is never published.
+
+`./node check` refuses a header with an undocumented call, struct, enum, `#define` or extern, a parameter without
+`@param`, a non-void function without `@return`, an unknown `@see` name, and an `@code` example that does not compile
+(`gcc -std=gnu11 -fsyntax-only -Wall -Werror`, so examples must be self-contained).
 
 ## CAN contract
 

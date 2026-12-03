@@ -2,6 +2,21 @@
 
 You write a small C program. The node runs it next to the base firmware. You never edit the base.
 
+**Searching the docs.** Run `./node docs`. It opens the searchable documentation in your browser, offline: this guide,
+every API call with its parameters and an example, the drivers, the simulator hooks and the examples. In VS Code, hover
+over a call to see the same text. The source of it all is `harness/Inc/node_api.h`. This guide explains the ideas, the
+order to do things in and what to do when something goes wrong. It does not repeat what each call takes: look that up in
+the reference.
+
+**Reading order.** To learn: [Setup](#setup), [First 5 minutes](#first-5-minutes), the
+[Tutorial](#tutorial-your-first-sensor-node), [The three functions](#the-three-functions),
+[Coming from Arduino](#coming-from-arduino). To build: [Recipes](#recipes),
+[Channels](#channels-getting-your-data-to-the-vehicle), [Pins](#pins), [Drivers](#drivers),
+[Testing without a board](#testing-without-a-board), [Background tasks](#background-tasks-and-node_lock),
+[Is it fast enough](#is-it-fast-enough). To look things up: [All the calls](#all-the-calls), [Rules](#rules),
+[RAM and flash](#ram-and-flash), [LED](#led-d2), [crashes](#when-the-app-crashes-or-hangs),
+[Log messages](#log-messages), [Troubleshooting](#troubleshooting).
+
 ```
   your app.c        ready drivers (gps, bno086)       user level: your code, in your app
   your own drivers  drivers/<name>/
@@ -24,14 +39,13 @@ the watchdog.
 from the app `telemetry_node` (the default app), which sends them on channels with well-known names. If your node should
 send your own data next to the GPS and IMU, copy `apps/telemetry_node` and add a channel 10.
 
-Honest limits, today:
+## What has been tested on hardware
 
-- The harness has not been run on real hardware yet. Expect to find bugs, and tell the firmware lead.
-- The GPS and IMU drivers were proven on hardware only in their old form, inside the base firmware. As user-level
-  drivers on top of the harness they have run only in the simulator so far.
-- Channels (`node_channel`, `node_send`) have run only in the simulator and in host tests, not on a board yet. The
-  vehicle ECU side (dashboard, SD card) is in the ECU repo. Until you have seen your channel there, trust the
-  simulator's lines and tell the firmware lead what you find.
+On 2026-12-02 `telemetry_node` ran on a real node: channels reached the vehicle ECU and the dashboard, the GPS and IMU
+drivers worked (so the UART, I2C, pin and background task calls they use did too), and the node was updated over the
+air. Not tried on a board yet, only in the simulator: SPI, pulse counters, `node_can_listen`, recovery after unplugging
+the GPS or the IMU, crash recovery and safe mode. The SD card recorder on the vehicle ECU is not tested either. If you
+find a problem, tell the firmware lead.
 
 ## Setup
 
@@ -53,10 +67,344 @@ To flash you also need a Black Magic Probe on the board's SWD header.
 ./node build my_app      # builds the firmware, prints flash and RAM use
 ./node flash my_app      # programs the board (add --no-power if the board has its own supply)
 ./node log               # shows what node_log() printed, live (Ctrl-C quits)
+./node docs              # opens the searchable reference in your browser
 ```
 
 `./node list` shows all apps. `./node check` tests everything and is what to run before you share code.
 `./node log` stops the processor for a few milliseconds every 0.5 s while it reads. The base firmware does not mind.
+
+## Tutorial: your first sensor node
+
+You will build a node with a brake pressure switch on a pin and a wheel speed sensor, sending both on one channel, and
+watch the decoded CAN frames in the simulator. No board is needed. Every step was run in the simulator; the output below
+is what it printed (shortened with `...`).
+
+### Step 1: start from the template
+
+```sh
+./node new brake_node
+./node sim brake_node --seconds 3
+```
+
+```
+[   0.000] SIM  app brake_node, node 0, drivers none, loop 10 ms, 3.0 s
+[   0.000] LOG  app brake_node, node id 0
+[   0.000] CAN  channel 0 "counter": count (u32), 4 bytes, DATA id 0x400
+[   0.000] LOG  hello from node 0
+[   1.000] LOG  sent counter 1
+[   1.001] CAN  ch0 counter  count 1
+[   2.000] LOG  sent counter 2
+[   2.001] CAN  ch0 counter  count 2
+--- sim finished: 3.000 s simulated, 300 loops of 10 ms ---
+CAN ch0 counter: 2 frames, 0.7 per second
+CAN descriptions: 38 frames, 12.7 per second; the receiver rebuilt 1 of 1 channels, each equal to what was registered
+bus load of this node: about 0 % of a 500 kbit/s bus (app 1 frames/s, descriptions 13 frames/s, heartbeat 1 frame/s)
+```
+
+The template is in `apps/brake_node/app.c`. It already shows the idea behind everything that follows. `user_setup()`
+runs once. `user_loop()` runs every 10 ms and must return quickly. The template does something once a second without
+ever waiting: it asks `node_millis()` what time it is and compares it with the time of the last send. This is
+**non-blocking timing**. The wrong way is `node_sleep_ms(1000)` inside `user_loop()`: the whole app would stand still for
+a second, and a button or a pulse arriving in that second would be seen late. Remember the pattern: keep the time of the
+last action in a variable, and act only when enough time has passed.
+
+The lines starting with `CAN` are the simulator decoding what your node puts on the bus. The `LOG` lines are your own
+`node_log()` calls. After the run it prints how many frames each channel sent.
+
+### Step 2: read the switch and send it
+
+Replace `apps/brake_node/app.c` with this. It has one channel with one value, the brake state, and sends it whenever the
+pin changes.
+
+```c
+#include "node_api.h"
+
+#define BRAKE_PIN  PIN_CS2
+
+/* One row per value: name, unit, type, scale. */
+static const struct node_field chassis_fields[] = {
+    { "brake", "", NODE_U8, 0 },        /* 1 = pressed, 0 = released */
+};
+
+static bool brake_down;
+
+void user_setup(void)
+{
+    node_channel(0, "chassis", chassis_fields, 1);
+    node_pin_mode(BRAKE_PIN, NODE_INPUT_PULLUP);    /* the switch connects the pin to GND */
+}
+
+void user_loop(void)
+{
+    bool down = !node_pin_read(BRAKE_PIN);          /* low = pressed */
+
+    if (down != brake_down) {
+        brake_down = down;
+        node_send(0, down ? 1 : 0);
+        node_log("brake %s", down ? "down" : "up");
+    }
+}
+```
+
+Three new ideas:
+
+- **The pin.** `PIN_CS2` is header J4 pin 9 (see [Pins](#pins)). The switch goes between that pin and GND. `NODE_INPUT_PULLUP`
+  switches a resistor on inside the chip that pulls the pin up to 3.3 V, so the pin reads high when the switch is open
+  and low when it is closed. That is why the code inverts the reading.
+- **The `static const` table.** A channel is described by a table with one row per value. The node does not copy it, it
+  keeps a pointer, so the table and the strings in it must live forever. `static const` does that. A table on the stack
+  is refused with a log line.
+- **Type and scale.** `NODE_U8` means the value travels as one unsigned byte, 0 to 255. Scale 0 means "1": the number you
+  send is the number on the wire.
+
+To test it you need a fake switch. Create `apps/brake_node/sim_inputs.c`. The simulator calls `sim_pin()` whenever your
+code reads a pin, and your answer is the level on the pin. This one presses the switch at 1.0 s and releases it at
+2.5 s, and the contacts bounce for 30 ms each time, like a real switch:
+
+```c
+/* Simulator only: the brake switch is pressed at 1.0 s and released at 2.5 s. Contacts bounce for 30 ms. */
+#include "sim.h"
+
+#define BOUNCE_MS  30U
+
+bool sim_pin(enum node_pin pin, uint32_t ms)
+{
+    bool pressed;
+
+    if (pin != PIN_CS2) {
+        return true;                                /* other pins: pull-up, nothing connected */
+    }
+    if ((ms >= 1000U && ms < 1000U + BOUNCE_MS) || (ms >= 2500U && ms < 2500U + BOUNCE_MS)) {
+        pressed = ((ms / 3U) & 1U) != 0U;           /* bouncing: flips every 3 ms */
+    } else {
+        pressed = ms >= 1000U + BOUNCE_MS && ms < 2500U;
+    }
+    return !pressed;                                /* the pull-up makes it high when not pressed */
+}
+```
+
+```sh
+./node sim brake_node --seconds 3
+```
+
+```
+[   0.000] CAN  channel 0 "chassis": brake (u8), 1 bytes, DATA id 0x400
+[   1.000] LOG  brake down
+[   1.001] CAN  ch0 chassis  brake 1
+[   1.010] LOG  brake up
+[   1.011] CAN  ch0 chassis  brake 0
+[   1.030] CAN  ch0 chassis  brake 1
+[   1.030] LOG  brake down
+[   2.510] CAN  ch0 chassis  brake 0
+[   2.510] LOG  brake up
+...
+CAN ch0 chassis: 4 frames, 1.3 per second
+```
+
+The vehicle would see the brake go down, up, and down again within 30 ms. A real switch does exactly this. The next step
+fixes it.
+
+### Step 3: debounce without waiting
+
+A new level counts only after it has stayed the same for 20 ms. You cannot do that with `node_sleep_ms(20)`; you use
+`node_millis()` again and remember when the pin last changed. Changes to `app.c` (the rest stays):
+
+```diff
+-#define BRAKE_PIN  PIN_CS2
++#define BRAKE_PIN    PIN_CS2
++#define DEBOUNCE_MS  20U
+ ...
+-static bool brake_down;
++static bool brake_down;                             /* the debounced state: what we trust */
++static bool raw_down;                               /* what the pin said last time */
++static uint32_t raw_changed_ms;                     /* when the pin last changed */
+ ...
+ void user_loop(void)
+ {
+-    bool down = !node_pin_read(BRAKE_PIN);          /* low = pressed */
++    uint32_t now = node_millis();
++    bool down = !node_pin_read(BRAKE_PIN);          /* low = pressed */
+ 
+-    if (down != brake_down) {
+-        brake_down = down;
+-        node_send(0, down ? 1 : 0);
+-        node_log("brake %s", down ? "down" : "up");
++    if (down != raw_down) {
++        raw_down = down;
++        raw_changed_ms = now;                       /* it moved: start timing again */
++    }
++    if (raw_down != brake_down && now - raw_changed_ms >= DEBOUNCE_MS) {
++        brake_down = raw_down;                      /* stable for 20 ms: believe it */
++        node_send(0, brake_down ? 1 : 0);
++        node_log("brake %s", brake_down ? "down" : "up");
+     }
+ }
+```
+
+`now - raw_changed_ms` is an unsigned subtraction, so it stays correct when the millisecond counter wraps after 49 days.
+
+```
+[   1.050] CAN  ch0 chassis  brake 1
+[   1.050] LOG  brake down
+[   2.530] CAN  ch0 chassis  brake 0
+[   2.530] LOG  brake up
+...
+CAN ch0 chassis: 2 frames, 0.7 per second
+```
+
+One press, one frame, 20 ms after the contacts settled.
+
+### Step 4: add the wheel speed
+
+A hall sensor on the wheel gives a pulse for each tooth. Counting pulses is fast work that must not be missed, so the
+firmware does it in the background: `node_counter_begin()` starts it, and `node_counter_hz()` tells you how many pulses
+per second there are now. We put speed in km/h and the pulse rate on the same channel as the brake, so the channel gets
+three values. The complete `app.c` now:
+
+```c
+#include "node_api.h"
+
+#define BRAKE_PIN       PIN_CS2         /* switch between the pin and GND */
+#define WHEEL_PIN       PIN_SCK         /* hall sensor, open collector */
+#define DEBOUNCE_MS     20U
+#define SEND_MS         100U
+#define TEETH_PER_REV   20.0f
+#define TIRE_M          1.60f
+
+/* brake 1 byte + speed 2 bytes + pulses 2 bytes = 5 of the 8 bytes a channel may have. */
+static const struct node_field chassis_fields[] = {
+    { "brake",  "",     NODE_U8,  0 },
+    { "speed",  "km/h", NODE_U16, 0.01f },      /* 0 .. 655.35 km/h in steps of 0.01 */
+    { "pulses", "Hz",   NODE_U16, 0.1f },       /* 0 .. 6553.5 Hz in steps of 0.1 */
+};
+
+static bool brake_down;                         /* debounced */
+static bool raw_down;
+static uint32_t raw_changed_ms;
+static uint32_t last_send_ms;
+
+static void send_chassis(void)
+{
+    float pulses_hz = node_counter_hz(WHEEL_PIN);
+    float speed_kmh = pulses_hz / TEETH_PER_REV * TIRE_M * 3.6f;
+
+    if (!node_send(0, brake_down ? 1 : 0, speed_kmh, pulses_hz)) {
+        node_log("send failed");                /* the reason is in the log, one line before */
+    }
+}
+
+void user_setup(void)
+{
+    if (!node_channel(0, "chassis", chassis_fields, 3)) {
+        node_log("channel refused");
+    }
+    if (!node_pin_mode(BRAKE_PIN, NODE_INPUT_PULLUP)) {
+        node_log("brake pin not available");
+    }
+    if (!node_counter_begin(WHEEL_PIN, 100)) {  /* ignore edges closer than 100 us */
+        node_log("wheel pin not available");
+    }
+}
+
+void user_loop(void)
+{
+    uint32_t now = node_millis();
+    bool down = !node_pin_read(BRAKE_PIN);
+
+    if (down != raw_down) {
+        raw_down = down;
+        raw_changed_ms = now;
+    }
+    if (raw_down != brake_down && now - raw_changed_ms >= DEBOUNCE_MS) {
+        brake_down = raw_down;
+        node_log("brake %s", brake_down ? "down" : "up");
+        send_chassis();                         /* a change goes out at once */
+        last_send_ms = now;
+    } else if (now - last_send_ms >= SEND_MS) {
+        send_chassis();
+        last_send_ms = now;
+    }
+}
+```
+
+What is new:
+
+- **Types and scale, again.** The speed has two decimals and never goes negative, so `NODE_U16` with scale 0.01: the
+  wire carries `round(speed / 0.01)`, a number up to 65 535, and the receiver multiplies by 0.01 again. Two bytes
+  instead of the four of a float. All the fields of a channel together must fit in 8 bytes: 1 + 2 + 2 = 5 here.
+  The [Channels](#channels-getting-your-data-to-the-vehicle) section has the [table of types](#types).
+- **Checking return values.** Every call that can fail returns `bool`. When it returns `false`, the harness has already
+  written the reason into the log. Checking costs one `if`, and without it a wrong pin number looks like a sensor that
+  reads zero. Step 5 shows what that looks like.
+- **Sending often and on change.** The channel goes out every 100 ms, and at once when the brake changes. A channel can
+  send at most once every 10 ms; if you send faster, the newest value replaces the one still waiting.
+
+The `sim_inputs.c` now fakes both inputs. Add the wheel to the file from step 2 (the `sim_pin()` function stays as it
+is). The simulator calls `sim_pulse_hz()` for a pin that you counted with `node_counter_begin()`, and generates that many
+pulses per second:
+
+```c
+/* The wheel is still for 0.5 s, then speeds up by 50 Hz per second. */
+float sim_pulse_hz(enum node_pin pin, uint32_t ms)
+{
+    if (pin != PIN_SCK || ms < 500U) {
+        return 0.0f;
+    }
+    return (float)(ms - 500U) / 20.0f;
+}
+```
+
+```sh
+./node sim brake_node --seconds 3
+```
+
+```
+[   0.000] SIM  app brake_node, node 0, drivers none, loop 10 ms, 3.0 s
+[   0.000] LOG  app brake_node, node id 0
+[   0.000] CAN  channel 0 "chassis": brake (u8), speed (u16, km/h, x0.01), pulses (u16, Hz, x0.1), 5 bytes, DATA id 0x400
+[   0.100] CAN  ch0 chassis  brake 0  speed 0.00 km/h  pulses 0.0 Hz
+...
+[   0.800] CAN  ch0 chassis  brake 0  speed 3.48 km/h  pulses 12.1 Hz
+[   0.900] CAN  ch0 chassis  brake 0  speed 4.92 km/h  pulses 17.1 Hz
+[   1.001] CAN  ch0 chassis  brake 0  speed 6.41 km/h  pulses 22.2 Hz
+[   1.050] LOG  brake down
+[   1.050] CAN  ch0 chassis  brake 1  speed 7.34 km/h  pulses 25.5 Hz
+[   1.150] CAN  ch0 chassis  brake 1  speed 8.36 km/h  pulses 29.0 Hz
+...
+[   2.530] LOG  brake up
+[   2.530] CAN  ch0 chassis  brake 0  speed 28.65 km/h  pulses 99.5 Hz
+...
+--- sim finished: 3.000 s simulated, 300 loops of 10 ms ---
+CAN ch0 chassis: 30 frames, 10.0 per second
+CAN descriptions: 47 frames, 15.7 per second; the receiver rebuilt 1 of 1 channels, each equal to what was registered
+bus load of this node: about 1 % of a 500 kbit/s bus (app 10 frames/s, descriptions 16 frames/s, heartbeat 1 frame/s)
+```
+
+That is the whole app: a debounced switch, a pulse counter, one channel. The node would send this to the vehicle ECU,
+which shows the channel `chassis` in the dashboard and records it. Add `--can-log FILE` to also get the raw frames
+(`time_ms id_hex data_hex`).
+
+### Step 5: break it on purpose
+
+A simulator is for making mistakes cheaply. Change `#define WHEEL_PIN` to `PIN_CS2`, the pin the brake already uses, and
+run again:
+
+```
+[   0.000] LOG  PIN_CS2 is already used by node_pin_mode()
+[   0.000] LOG  wheel pin not available
+[   0.100] LOG  PIN_CS2: node_counter_begin() first
+[   0.100] CAN  ch0 chassis  brake 0  speed 0.00 km/h  pulses 0.0 Hz
+```
+
+The first line is the harness telling you why `node_counter_begin()` returned `false`. The second is your own check. The
+third is the harness again: you went on to read a counter that was never started. The app did not crash and sent
+zeros, which is exactly the failure that is hard to see when you do not read the log. Every message you can get is
+explained in [Log messages](#log-messages).
+
+Next steps: `./node build brake_node` to check that it fits, `./node flash brake_node` to program a board, and
+`./node log` to see your `node_log()` lines from the real node. Give the node a unique `APP_NODE_ID` in `app.cmake`
+first if there are several nodes on the bus. The pulse counter has not been tried on a board yet (see [What has been
+tested on hardware](#what-has-been-tested-on-hardware)), so check the speed against a known wheel speed before you trust it.
 
 ## The three functions
 
@@ -87,6 +435,38 @@ build and lists the drivers there are (`./node list` shows them too).
 
 Other `.c` files in your app folder are built too. `sim_inputs.c` is only for the simulator.
 
+## Coming from Arduino
+
+| Arduino | Here | Note |
+|---|---|---|
+| `setup()` | `user_setup()` | Runs once. Register channels, set up pins and buses here. |
+| `loop()` | `user_loop()` | Called every `APP_LOOP_MS` (10 ms by default), not as fast as possible. |
+| `pinMode(p, INPUT_PULLUP)` | `node_pin_mode(PIN_CS2, NODE_INPUT_PULLUP)` | Pins are `PIN_SCK`, `PIN_MISO`, `PIN_MOSI`, `PIN_CS0`, `PIN_CS1`, `PIN_CS2`, not numbers. Also `NODE_INPUT`, `NODE_INPUT_PULLDOWN`, `NODE_OUTPUT`. |
+| `digitalWrite(p, HIGH)` | `node_pin_write(pin, true)` | The pin must be set to `NODE_OUTPUT` first. |
+| `digitalRead(p)` | `node_pin_read(pin)` | Returns `bool`. |
+| `analogRead(p)` | none | The node has no analog inputs. Use an I2C or SPI ADC chip, see `examples/04_i2c_adc`. |
+| `analogWrite(p, v)` (PWM) | none | There is no PWM output. |
+| `delay(ms)` | `node_sleep_ms(ms)` | Only for short waits. For anything periodic use `node_millis()` as in the [Tutorial](#tutorial-your-first-sensor-node). |
+| `millis()` | `node_millis()` | Same meaning. Wraps after 49 days. |
+| `micros()` | none | The clock counts milliseconds. |
+| `Serial.print`, `Serial.println` | `node_log("text %d", x)` | printf style, adds the newline. Read it with `./node log` or `./node sim`. It does not go out of a pin. |
+| `Serial1`, `SoftwareSerial` | `node_uart_begin(baud)`, `node_uart_write()`, `node_uart_read()` | One UART: TX is `PIN_CS0`, RX is `PIN_CS1`. 8N1. Reading never waits. |
+| `Wire.begin()` | `node_i2c_begin(400000)` | Header J5. 100 kHz or 400 kHz, shared by all devices. |
+| `Wire.beginTransmission()`, `Wire.write()`, `Wire.endTransmission()` | `node_i2c_write(addr, data, len)` | One call sends the whole message. `node_i2c_write_reg(addr, reg, value)` writes one register. |
+| `Wire.requestFrom()`, `Wire.read()` | `node_i2c_read(addr, buf, len)` | `node_i2c_read_regs(addr, first_reg, buf, len)` reads from a register. Addresses are 7-bit, as in Wire. |
+| `SPI.begin()` | `node_spi_begin(cs, hz, mode)` | Once per chip. The chip select is one of `PIN_CS0`, `PIN_CS1`, `PIN_CS2`. |
+| `SPI.transfer()` | `node_spi_transfer(cs, tx, rx, len)` | Sends and receives `len` bytes in one call and handles the chip select for you. Speed and mode are given in `node_spi_begin`, there is no `SPISettings`. |
+| `attachInterrupt()` | `node_counter_begin(pin, min_gap_us)`, `node_counter_hz(pin)`, `node_counter_read(pin)` | For counting pulses. For anything else: read the pin in `user_loop()`, or wait for it with `node_pin_wait()` in a background task. You cannot run your own code in an interrupt. |
+| `LED_BUILTIN` | `node_led(true)` | The status LED D2, not a pin number. `node_led_auto()` gives it back to the base. |
+| `String`, `malloc`, `new` | none | Use `static` arrays and `char` buffers. |
+
+The real differences. `user_loop()` has a fixed period and the node does other work in between, so never wait in it: keep
+time with `node_millis()` and come back next time (see the [Tutorial](#tutorial-your-first-sensor-node)). All pins are 3.3 V only, and J4 pin 1 is the raw
+12 V battery, so a wrong wire can destroy the chip. The code is C, not C++: no classes, no `String`, no overloaded
+functions, no `Serial.print(x)` that guesses the type. There is no `Serial` to a PC at all; the output of `node_log()`
+goes to a buffer that `./node log` reads through the debug probe. And your data leaves the node as CAN channels, not as
+text.
+
 ## Recipes
 
 | You want to | Read |
@@ -102,7 +482,7 @@ Other `.c` files in your app folder are built too. `sim_inputs.c` is only for th
 
 `telemetry_node` is the real app of the vehicle's GPS and IMU node. It starts the two drivers, decides what is due
 (GPS channels per new position, IMU samples at `TELEMETRY_IMU_RATE_HZ`, status once a second) and sends ten ordinary
-channels with `node_send()`, named as `common/Inc/std_channels.h` says (see "Well-known channels" below). It also shows
+channels with `node_send()`, named as `common/Inc/std_channels.h` says (see [Well-known channels](#well-known-channels) below). It also shows
 the GPS fix on the LED. What it sends is set in its `config.h`; a part that is switched off registers no channels.
 `./node sim telemetry_node` prints every frame with its values.
 
@@ -117,26 +497,6 @@ decoded with its names and units):
 [   3.050] LED  on
 [   1.025] PIN  PIN_CS2 = high
 ```
-
-## All the calls
-
-Everything is in `harness/Inc/node_api.h`, with a comment on each. A call that can fail returns `bool`, and on `false`
-the reason is in the log.
-
-| Group | Calls |
-|---|---|
-| Your functions | `user_setup`, `user_loop`, `user_on_can` |
-| Time | `node_millis`, `node_sleep_ms` |
-| Log | `node_log` (like printf: `%d %u %x %c %s %f`, width, precision) |
-| LED | `node_led`, `node_led_auto` |
-| CAN send | `node_channel`, `node_send` (`node_send_values`), `struct node_field`, `enum node_type` |
-| CAN receive | `node_can_listen`, `node_get`, `node_get_f32`, `node_get_i32`, `node_get_i16`, `node_id` |
-| Pins | `node_pin_mode`, `node_pin_write`, `node_pin_read`, `node_pin_wait` |
-| Pulse counter | `node_counter_begin`, `node_counter_read`, `node_counter_hz` |
-| I2C (header J5) | `node_i2c_begin`, `node_i2c_write`, `node_i2c_read`, `node_i2c_write_reg`, `node_i2c_read_regs`, `node_i2c_last_error`, `node_i2c_log_errors` |
-| SPI (header J4) | `node_spi_begin`, `node_spi_transfer` |
-| UART (header J4) | `node_uart_begin`, `node_uart_write`, `node_uart_read`, `node_uart_errors` |
-| Background tasks | `node_task_start`, `node_lock`, `node_unlock` |
 
 ## Channels: getting your data to the vehicle
 
@@ -204,7 +564,7 @@ channels.
 ### Rules
 
 All of them are checked. A mistake gives `false` and one line in the log that says what to change (`./node sim` shows
-the same line).
+the same line). The lines are in [Log messages](#log-messages).
 
 - Channel numbers 0 to 31, each used once on your node. Names are unique on your node too.
 - Channel name: 1 to 15 characters. Field name: 1 to 11, unique in the channel. Unit: 0 to 7 (`""` for none). Only
@@ -258,6 +618,7 @@ void user_on_can(const struct node_can_msg *msg)    /* msg->from_node, msg->chan
 (and the channel number) in a header that both apps include: then the two can never disagree. `examples/03_wheel_speed`
 and `examples/05_two_nodes` do this with `wheel_channel.h`. `node_get_f32`, `node_get_i32` and `node_get_i16` read the
 raw bytes without a table. You cannot listen to your own node id, and messages you did not ask for are never delivered.
+Up to 15 received messages can wait on the board (16 in the simulator) for the next `user_on_can()` round; more are dropped and the log says so.
 
 ## Pins
 
@@ -284,8 +645,9 @@ raw bytes without a table. You cannot listen to your own node id, and messages y
 - There are no analog inputs. Use an I2C or SPI ADC (see example 04, it also shows a voltage divider).
 - `node_counter_begin/_hz/_read`: counts pulses in the background (pull-up on, falling edges).
 - `node_i2c_begin(100000)` or `400000`. All devices on the bus share the speed. 7-bit addresses.
-- `node_spi_begin(cs, hz, mode)` once per chip. Each chip has its own speed (up to 1 MHz) and mode 0..3.
-- `node_uart_begin(baud)`: 8N1, 1200 to 921600 baud. Reading never waits: bytes wait in a 512 byte buffer for you.
+- `node_spi_begin(cs, hz, mode)` once per chip. Each chip has its own speed (10 kHz to 1 MHz) and mode 0..3.
+- `node_uart_begin(baud)`: 8N1, 1200 to 921600 baud. Reading never waits: bytes wait in a 512 byte ring buffer for you
+  (511 of them fit, see [Is it fast enough](#is-it-fast-enough)).
 
 ## Drivers
 
@@ -324,7 +686,8 @@ void user_loop(void)
 | `bno086` | BNO086 IMU | I2C at 400 kHz, `PIN_MISO` (reset), `PIN_MOSI` (interrupt), one background task named `imu` | `bno086_begin(rate_hz)` (1..100), `bno086_read` (false = not running yet), `bno086_get_snapshot` |
 
 The headers have all the details. `examples/06_imu_gps` uses both. The `bno086` driver runs in a background task
-because the chip is slow and needs waits. You do not see that in your code.
+because the chip is slow and needs waits. You do not see that in your code. It also switches the "I2C: no answer" log
+lines off for the whole bus (`node_i2c_log_errors(false)`), because the chip does not answer while it is busy.
 
 ### Writing your own
 
@@ -363,19 +726,103 @@ Rules for a driver:
   (see below) if the chip needs long waits.
 - Check every return value. Every call that fails explains itself in the log.
 - Claim the pins in the `begin` function, so a clash shows up at start-up, not later.
-- Give the driver a model of the chip for the simulator, so it can be tested without a board (next section).
+- Give the driver a model of the chip for the simulator, so it can be tested without a board (see [Testing without a
+  board](#testing-without-a-board)).
 
-### Testing a driver in the simulator
+## Testing without a board
 
-`./node sim` runs your real driver code. Only the world around it is fake. For a chip of your own, put the model in the
-app's `sim_inputs.c`: `sim_i2c()` (example 04), `sim_spi()` (example 07), `sim_uart()` and `sim_uart_tx()`, `sim_pin()`.
-Their descriptions are in `harness/sim/sim.h`. A driver in `drivers/<name>/` can bring its model as
-`sim_device.c`, which registers itself with `sim_device_add()`. It is built into the simulator when the app lists the
-driver, never into the firmware. The two ready drivers have one, written from the chip's data, not from the driver code.
+`./node sim <app>` runs your real code on your PC: your app, your drivers and the real harness logic. Only the world
+around it is fake: the pins, the I2C and SPI chips, the serial device, the other nodes on the bus. Time is virtual, so a
+run takes a moment. Options: `--seconds N` (default 5), `--can-log FILE` (every frame, one per line).
+
+You describe the fake world in `apps/<your app>/sim_inputs.c`. It is built only for the simulator, never into the
+firmware. Define only the hooks you need; each has a default. The full descriptions are in `harness/sim/sim.h`.
+
+| Hook | What it fakes | Default |
+|---|---|---|
+| `sim_pin(pin, ms)` | the level of an input pin | high with a pull-up, else low |
+| `sim_pulse_hz(pin, ms)` | the pulse rate on a pin counted with `node_counter_begin()` | 0 |
+| `sim_i2c(addr, tx, ntx, rx, nrx)` | an I2C device (example 04) | nobody there, a NACK |
+| `sim_spi(cs, tx, rx, len)` | an SPI chip (example 07) | no chip: reads give 0xFF |
+| `sim_uart(ms, out, max)`, `sim_uart_tx(data, len)` | a serial device: what it sends, and what the app sent | nothing |
+| `sim_every_ms(ms)` | a script, called once per simulated millisecond | nothing |
+| `sim_can_inject(from_node, channel, data)` | another node sends a message (call it from `sim_every_ms`) | not used |
+| `sim_pin_mode(pin)`, `sim_pin_output(pin, &level)` | read back what the app set on a pin | |
+
+An app that listens to another node, tested with no second node. The app lights the LED above 10 km/h when node 1 sends
+its speed on channel 0:
+
+```c
+/* app.c */
+#include "node_api.h"
+
+/* The table of the sender (node 1, channel 0). In a real project it lives in a shared header. */
+static const struct node_field wheel_fields[] = {
+    { "speed", "km/h", NODE_U16, 0.01f },
+};
+
+void user_setup(void)
+{
+    node_can_listen(1, 0);                          /* node 1, channel 0 */
+}
+
+void user_loop(void)
+{
+}
+
+void user_on_can(const struct node_can_msg *msg)
+{
+    float speed = (float)node_get(wheel_fields, 1, msg->data, 0);
+
+    node_led(speed > 10.0f);                        /* LED on above 10 km/h */
+    node_log("wheel speed %.1f km/h", (double)speed);
+}
+```
+
+```c
+/* sim_inputs.c: node 1 sends its speed every 500 ms, rising by 5 km/h each time. */
+#include "sim.h"
+
+void sim_every_ms(uint32_t ms)
+{
+    if (ms > 0U && ms % 500U == 0U) {
+        uint8_t data[8] = { 0 };
+        uint32_t raw = ms;                          /* speed = ms / 100 km/h, in steps of 0.01 */
+
+        data[0] = (uint8_t)(raw & 0xFFU);           /* u16, little endian */
+        data[1] = (uint8_t)(raw >> 8);
+        sim_can_inject(1, 0, data);
+    }
+}
+```
+
+```
+[   0.000] SIM  app wheel_listener, node 0, drivers none, loop 10 ms, 2.2 s
+[   0.000] LOG  app wheel_listener, node id 0
+[   0.500] LED  off
+[   0.500] LOG  wheel speed 5.0 km/h
+[   1.000] LOG  wheel speed 10.0 km/h
+[   1.500] LED  on
+[   1.500] LOG  wheel speed 15.0 km/h
+[   2.000] LOG  wheel speed 20.0 km/h
+```
+
+`sim_can_inject` takes the raw 8 bytes of the frame, laid out as the channel's fields say. A message is delivered only if
+the app called `node_can_listen()` for it.
+
+For a chip of your own, put the model in `sim_i2c()`, `sim_spi()` or `sim_uart()` and run your driver against it. For
+I2C and the UART your hook is asked first; a device model gets the call when it does not answer. A driver in
+`drivers/<name>/` can bring its model as `sim_device.c`, which registers itself with `sim_device_add()`. It is built
+into the simulator when the app lists the driver, never into the firmware. The two ready drivers have one, written from
+the chip's data, not from the driver code.
 
 The simulated BNO086 can misbehave, to test the driver's recovery: `SIM_BNO=absent ./node sim telemetry_node`
 (nobody on the bus), `SIM_BNO=nack` (random NACKs), `SIM_BNO=dies` (stops at 3 s until a hardware reset).
 `./node check` runs all three.
+
+What the simulator does not do: I2C and SPI calls take no simulated time (on the board they do, see [Is it fast enough](#is-it-fast-enough)),
+it never makes an I2C bus error, and it does not crash. A loop that is on time in the simulator can still be late on the
+board.
 
 ## Background tasks and node_lock
 
@@ -440,6 +887,83 @@ The second mistake is forgetting the lock on one side. The result is a value tha
 which is the worst kind of bug. Lock in both places, or use a variable that holds one 32-bit value (that one is never
 torn).
 
+## Is it fast enough?
+
+The numbers an app author needs. All of them are read from the firmware source; the bus times are computed from the bus
+speed and are approximate (add some software overhead).
+
+**The loop.**
+
+- `user_loop()` is called every `APP_LOOP_MS` (1 to 1000 ms, default 10). The time is kept with a 1 kHz tick, so
+  `node_millis()` has a resolution of 1 ms.
+- If a call takes longer than the period, the next call comes one full period after it ended. Missed calls are not made
+  up. A loop that is regularly late runs slower than you set, not faster in bursts.
+- Each period `user_on_can()` runs for every waiting message first, then `user_loop()`. A slow `user_on_can()` makes the
+  loop late too.
+- Stuck: if one call of your code (`user_setup()`, `user_loop()` or `user_on_can()`) runs more than 2 s without sleeping
+  or returning, the LED shows 3 blinks and the log says `app stuck`. A call to `node_sleep_ms()` or `node_pin_wait()`
+  starts the 2 s again. On the board `user_setup()` is covered too, the simulator does not warn about it.
+
+**CAN.**
+
+- Each channel goes out at most once every 10 ms. The node sends at most one data frame per millisecond, all channels
+  together.
+- At most 8 channels can be listened to. Up to 15 received messages (16 in the simulator) can wait between two loops. More are lost and the
+  log says `CAN receive queue full`.
+
+**I2C** (header J5). A byte takes 9 clock periods (8 bits and the acknowledge). A register read sends the address and the
+register number, then the address again, then reads. About, without software overhead:
+
+| Call | At 100 kHz | At 400 kHz |
+|---|---|---|
+| `node_i2c_read_regs`, 2 bytes (a temperature) | 0.5 ms | 0.1 ms |
+| `node_i2c_read_regs`, 6 bytes | 0.8 ms | 0.2 ms |
+| `node_i2c_read_regs`, 32 bytes | 3.2 ms | 0.8 ms |
+| `node_i2c_read_regs`, 128 bytes | 12 ms | 3 ms |
+| `node_i2c_write`, 2 bytes | 0.3 ms | 0.07 ms |
+
+A device may hold the clock line (clock stretching). A transfer then waits for it, up to 150 ms, and then fails. After a
+bus error the node resets the bus, which can take up to about 200 ms more while it waits for a stretching device. So one
+bad I2C call can take a third of a second, well below the 2 s stuck limit but long for a 10 ms loop. The bus is shared:
+while one thread uses it, the others wait for it.
+
+**SPI** (header J4). The node generates the clock itself, bit by bit. A byte takes about 8 / hz seconds, and the speed you
+give is a maximum. At 1 MHz 4 bytes take about 0.03 ms and 16 bytes about 0.13 ms. At 100 kHz 4 bytes take about 0.3 ms
+and 16 bytes about 1.3 ms. At the lowest speed, 10 kHz, one byte takes 0.8 ms. The call returns when the transfer is done.
+
+**UART** (header J4). A byte is 10 bits on the wire: 1 start, 8 data, 1 stop. `node_uart_write()` waits until
+everything is sent, so it takes about len x 10 / baud: at 9600 baud 1.04 ms per byte (a 20 byte command takes 21 ms), at
+115200 baud 0.09 ms per byte (100 bytes take 8.7 ms). `node_uart_read()` never waits.
+
+The receive buffer has 512 slots and holds up to 511 bytes. Bytes that arrive when it is full are lost and counted in
+`node_uart_errors()`. How long you can stay away from reading: 511 bytes at 9600 baud arrive in about 0.5 s, at 115200
+baud in about 44 ms, at 921600 baud in about 5.5 ms. Read in every `user_loop()` and you are safe at any speed with a
+10 ms loop.
+
+**Log.** The log buffer on the board holds 2 KB, about 20 lines. Older lines are overwritten when the app logs more than
+that between two reads of `./node log`. A line is cut at 119 characters.
+
+## All the calls
+
+Everything is in `harness/Inc/node_api.h`, with a comment on each. `./node docs` opens the same text as a searchable
+reference with an example per call (see the top of this guide). A call that can fail returns `bool`, and on `false` the
+reason is in the log.
+
+| Group | Calls |
+|---|---|
+| Your functions | `user_setup`, `user_loop`, `user_on_can` |
+| Time | `node_millis`, `node_sleep_ms` |
+| Log | `node_log` (like printf: `%d %u %x %c %s %f`, width, precision) |
+| LED | `node_led`, `node_led_auto` |
+| CAN send | `node_channel`, `node_send` (`node_send_values`), `struct node_field`, `enum node_type` |
+| CAN receive | `node_can_listen`, `node_get`, `node_get_f32`, `node_get_i32`, `node_get_i16`, `node_id` |
+| Pins | `node_pin_mode`, `node_pin_write`, `node_pin_read`, `node_pin_wait` |
+| Pulse counter | `node_counter_begin`, `node_counter_read`, `node_counter_hz` |
+| I2C (header J5) | `node_i2c_begin`, `node_i2c_write`, `node_i2c_read`, `node_i2c_write_reg`, `node_i2c_read_regs`, `node_i2c_last_error`, `node_i2c_log_errors` |
+| SPI (header J4) | `node_spi_begin`, `node_spi_transfer` |
+| UART (header J4) | `node_uart_begin`, `node_uart_write`, `node_uart_read`, `node_uart_errors` |
+| Background tasks | `node_task_start`, `node_lock`, `node_unlock` |
+
 ## Rules
 
 - Give every node on the bus a unique `APP_NODE_ID`.
@@ -482,12 +1006,13 @@ app asked.
 
 ## When the app crashes or hangs
 
-- Stuck: if `user_loop()` is inside your code for more than 2 s without sleeping or returning, the LED shows 3 blinks
-  and the log says `app stuck: user_loop() has not returned for 2 s`. The base keeps running.
+- Stuck: if your code is running for more than 2 s without sleeping or returning, the LED shows 3 blinks and the log says
+  `app stuck: user_loop() has not returned for 2 s`. The base keeps running.
 - Crash (HardFault, stack overflow, watchdog): the node resets and the log starts with
   `last reset: HardFault in thread "app" pc=0x... ` (a task has its own name). `./node log` then prints the function and line.
 - Three crashes in a row: **safe mode**. The base runs, your app does not, and the log says so. Fix the app and flash
-  again, or press reset to try once more.
+  again, or press reset to try once more. A run that lasts longer than 30 s starts the count again.
+- Crash recovery and safe mode have not been tried on a board yet (see [What has been tested on hardware](#what-has-been-tested-on-hardware)).
 
 ## Escape hatch
 
@@ -496,7 +1021,159 @@ directly if the API has a gap (a second timer, a DAC). You then own the conseque
 pins or peripherals you take behind its back. Ask the firmware lead first. A driver in `drivers` never does
 this: it stays on `node_api.h`, so the simulator can run it.
 
+## Log messages
+
+Paste the line you got into the search box of `./node docs`, or look it up here. The text is as in the source, with
+example values where the source prints a number or a name. The board and the simulator print the same lines, except
+where a table says otherwise. On the board each line starts with the time (`[    1.025] `), in the simulator with the
+time and `LOG`. `./node log` shows the last 2 KB of the log.
+
+Two things help when reading it. A mistake in a fast loop does not flood the log: the channel and send messages come at
+most once per second per channel, the pin warnings once per pin, and the I2C messages at most once per second. So a line
+you see once may be happening every loop. And the line is the first thing to read: when a call returned `false`, the
+reason is the line just before your own message.
+
+### Channels and sending
+
+| Message | Why | What to do |
+|---|---|---|
+| `node_channel: channel 40 does not exist, use 0 to 31` | The channel number is above 31. | Use 0 to 31. |
+| `node_channel 0: the name is NULL` (or `the field table is NULL`) | A NULL pointer was passed. | Pass a string literal and the table. |
+| `node_channel 0: a channel needs 1 to 8 fields, you gave 0` | The field count is 0 or more than 8. | Pass the number of rows in the table, 1 to 8. |
+| `node_channel 0: the name is not in static memory (on the stack?). Use a string literal like "wheel"` | The channel name is in RAM that may change, for example a local array. | Write the name as a string literal. |
+| `node_channel 0: the field table is not static (on the stack?). Declare it "static const struct node_field fields[]"` | The table is a local variable. The node keeps a pointer to it. | Declare the table `static const` outside any function. |
+| `node_channel 0: the channel name is longer than 15 characters` | The channel name is too long. Field names have a limit of 11 and units of 7, the line then says `the name of field 1` or `the unit of field 1`. | Shorten it. |
+| `node_channel 0: the channel name is empty` | A channel name or field name has no characters. Units may be empty. | Give it a name. |
+| `node_channel 0: the channel name has a character that is not allowed (position 4). Use printable ASCII, no " and no \` | A name or unit contains a non-ASCII character, a control character, a `"` or a `\`. The position counts from 0. | Use plain letters, digits and punctuation. |
+| `node_channel 0: the name or the unit of field 1 is NULL or not static (on the stack?). Use string literals` | A field's name or unit is a NULL pointer or in RAM that may change. | Use string literals, `""` for no unit. |
+| `node_channel 0: field 1 (speed) has no valid type. Use NODE_F32, NODE_I16 ...` | The type is not one of the `enum node_type` values (usually an uninitialised field). | Use a `NODE_` type. |
+| `node_channel 0: the scale of field 1 (speed) is not a number` | The scale is NaN or infinite. | Use a finite number, 0 for "1". |
+| `node_channel 0: two fields are called "speed". Field names must differ` | Two rows have the same name. | Rename one. |
+| `node_channel 0: the fields need 12 bytes, 8 fit. Use i16 or i8 with a scale. Sizes: x 4 + y 4 + z 4` | The fields do not fit in one frame. The line lists the bytes of each. | Use `NODE_I16` with a scale, or split into two channels. |
+| `node_channel 0: this channel is already registered as "wheel" with other fields. Use another channel number` | The channel number was registered before with a different name or table. | Give each channel its own number. |
+| `node_channel 1: the name "wheel" is already used by channel 0. Names must differ` | Two channels of your node have the same name. | Rename one. |
+| `node_channel 0: ` followed by a reason | The shared check in `can_channels.c` refused it after the checks above passed. This should not happen. | Tell the firmware lead. |
+| `node_send: channel 40 does not exist, use 0 to 31` | The channel number is above 31. | Use 0 to 31. |
+| `node_send(3): channel 3 is not registered. Call node_channel(3, ...) in user_setup() first` | `node_channel()` did not run or was refused. | Call it in `user_setup()` and read the lines before this one. |
+| `node_send(0): 2 values given but channel 0 (chassis) has 3 fields` | One value per row of the table, no more, no less. | Give exactly one value per field. |
+
+### Receiving
+
+| Message | Why | What to do |
+|---|---|---|
+| `node_can_listen: the node must be 0..15 and the channel 0..31` | A number is out of range. | Node ids are 0 to 15, channels 0 to 31. |
+| `node_can_listen: node 1 is this node: you cannot listen to yourself` | You asked for your own node id. | Use the other node's id. |
+| `node_can_listen: at most 8 channels` | The ninth `node_can_listen()`. | Listen to fewer channels. |
+| `node_get: index 3 is not a field of this table (2 fields)` | The index is beyond the table, or a pointer is NULL. The result is 0. | Use an index below the field count. |
+| `node_get: the field table is not valid (a bad type, or more than 8 bytes)` | The table has a bad type or needs more than 8 bytes. The result is 0. | Pass the same table the sender registered. |
+| `CAN receive queue full: 5 messages lost` | More than 15 messages (16 in the simulator) arrived between two loops. Said at most once a second. | Make `user_loop()` and `user_on_can()` faster, listen to fewer channels. |
+
+### Pins and counters
+
+| Message | Why | What to do |
+|---|---|---|
+| `bad pin number 9` | The pin is not one of `PIN_SCK` to `PIN_CS2`. Said once. | Use the `PIN_` names. |
+| `PIN_CS0 is already used by the UART` | The pin has another use: `node_pin_mode()`, `the pulse counter`, `SPI` or `the UART`. | Use another pin, or drop the other use. The `gps` driver takes CS0 and CS1. |
+| `PIN_CS2: unknown pin mode` | The mode is not one of the `NODE_INPUT...` values. | Use `NODE_INPUT`, `NODE_INPUT_PULLUP`, `NODE_INPUT_PULLDOWN` or `NODE_OUTPUT`. |
+| `PIN_CS2: write ignored, call node_pin_mode(pin, NODE_OUTPUT) first` | `node_pin_write()` on a pin that is not an output. Said once per pin. | Set the pin to `NODE_OUTPUT` in `user_setup()`. |
+| `PIN_CS2: read gives false, call node_pin_mode() first` | `node_pin_read()` on a pin that was never set up. Said once per pin. | Call `node_pin_mode()` first. |
+| `PIN_CS2: wait gives false, call node_pin_mode() first` | The same for `node_pin_wait()`. | Call `node_pin_mode()` first. |
+| `PIN_SCK: node_counter_begin() first` | `node_counter_read()` or `node_counter_hz()` on a pin without a counter. Said once per pin. | Call `node_counter_begin()` in `user_setup()` and check its result. |
+| `node_counter_begin: min_gap_us can be at most 500000` | The bounce gap is larger than 0.5 s. | Use 100 for a hall sensor, up to a few thousand for a switch. |
+
+### I2C
+
+| Message | Why | What to do |
+|---|---|---|
+| `node_i2c_begin: hz must be 100000 or 400000` | Other speeds are not supported. | Use one of the two. |
+| `I2C: could not start the bus` | The I2C peripheral could not be started or reset (board only). | Check that nothing holds SDA or SCL low. Tell the firmware lead if it stays. |
+| `I2C: call node_i2c_begin() first` | A transfer before `node_i2c_begin()`. Said once. | Call `node_i2c_begin()` in `user_setup()` (or in a driver's `begin`). |
+| `I2C: the address is 7 bits (0..0x7F) and at most 65535 bytes at a time` | The address is above 0x7F (for example the 8-bit form with the read/write bit), or the length is too large. | Use the 7-bit address. Datasheets often list the 8-bit form: shift it right by one. |
+| `I2C: no answer from address 0x48` | Nobody acknowledged the address. | Wiring, pull-ups, power, the address (check the address pin), and `node_i2c_begin()`. `node_i2c_last_error()` tells the cause. A driver that expects the silence turns this line off with `node_i2c_log_errors(false)`, the `bno086` does. |
+| `I2C: bus error talking to 0x48, bus reset` | The transfer failed in another way than a missing answer: a noisy or stuck bus (board only). The node reset the bus. The call returned `false` and was not repeated. | Check wiring and pull-ups. Try 100 kHz. Repeat the call in your code if the device is flaky. |
+
+### SPI
+
+| Message | Why | What to do |
+|---|---|---|
+| `PIN_SCK is an SPI data pin: use PIN_CS0, PIN_CS1 or PIN_CS2 as chip select` | The first argument of `node_spi_begin()` was SCK, MISO or MOSI. | Pass the chip select pin. |
+| `node_spi_begin: hz must be 10000..1000000 and mode 0..3` | A value is out of range. | Use 10 kHz to 1 MHz and a mode 0 to 3. |
+| `PIN_MISO is already used by node_pin_mode()` (or another use) | SPI needs SCK, MISO, MOSI and the chip select. One of them is taken. | See [Pins and counters](#pins-and-counters). |
+| `node_spi_transfer: call node_spi_begin(PIN_CS2) first` | A transfer to a chip that was never started. | Call `node_spi_begin()` for that chip select in `user_setup()`. |
+
+### UART
+
+| Message | Why | What to do |
+|---|---|---|
+| `node_uart_begin: baud must be 1200..921600` | The baud rate is out of range. | Use 1200 to 921600. |
+| `PIN_CS0 is already used by node_pin_mode()` (or another use) | The UART needs `PIN_CS0` (TX) and `PIN_CS1` (RX). | Free the pins, or do not use the UART. |
+| `UART: could not start` | The peripheral did not start (board only). | Tell the firmware lead. |
+| `UART: call node_uart_begin() first` | `node_uart_write()` before `node_uart_begin()`. Said once. | Call `node_uart_begin()` in `user_setup()`. |
+| `UART: sending timed out` | The send took longer than the baud rate allows, plus 10 % and 20 ms (board only). | Should not happen. Tell the firmware lead. |
+
+### Tasks and lock
+
+| Message | Why | What to do |
+|---|---|---|
+| `node_task_start: no function given` | The function pointer is NULL. | Pass the task function. |
+| `node_task_start: at most 2 tasks` | A third task. The `bno086` driver uses one. | Combine the work into one task, or into `user_loop()`. |
+| `node_task_start: could not start the task` | The kernel refused the task (board only). | Tell the firmware lead. |
+
+The lock mistakes (sleeping while holding `node_lock()`, a missing unlock) are reported by the simulator only: see
+[Simulator only](#simulator-only).
+
+### Start-up and crashes
+
+| Message | Why | What to do |
+|---|---|---|
+| `app telemetry_node, node id 1` | The first line after every start: the app name and its node id. | Check that it is the app and the id you flashed. |
+| `app stuck: user_loop() has not returned for 2 s` | Your code has run for more than 2 s without sleeping or returning. The LED shows 3 blinks. The base keeps running. | Find the endless loop or the long wait. Use `node_millis()`, or a task. |
+| `last reset: watchdog` | The watchdog reset the node: a base thread (led, can or ota) did not report in for about 2 s. | Look for code that keeps the processor from running other threads. Tell the firmware lead. |
+| `last reset: stack overflow in thread "app": make big local arrays static` | The app thread or a task ran out of stack (3 KB, 2 KB). The name is the thread or task. | Make big local arrays `static`, call less deeply. |
+| `last reset: HardFault in thread "app" pc=0x08004a1c lr=0x08004a05 cfsr=0x00020000` | A crash: a bad pointer or similar. The kinds are `HardFault`, `MemManage`, `BusFault`, `UsageFault` and `NMI`. `./node log` adds the function and line of `pc`. | Look at that function. Check pointers and array indexes. |
+| `SAFE MODE: the app crashed 3 times in a row and is switched off. Fix it and flash again, or press reset to retry.` | Three crashes in a row. The base runs, your app does not. | Fix the app and flash again. |
+
+### GPS and IMU drivers
+
+The drivers log very little by themselves. What you see comes from the calls they make (see the other tables), and the
+state is on the channels `gps_fix` and `imu_stat` of `telemetry_node`.
+
+| Message | Why | What to do |
+|---|---|---|
+| `bno086_begin: rate_hz must be 1..100` | The rate is out of range. | Use 1 to 100. |
+| `bno086_begin: already started` | `bno086_begin()` was called twice. | Call it once, in `user_setup()`. |
+| `PIN_CS0 is already used by node_pin_mode()` (or another use), after `gps_begin()` | The GPS needs the UART, which is `PIN_CS0` and `PIN_CS1`. `gps_begin()` returned `false`. | Free the two pins. |
+| `PIN_MISO is already used by node_pin_mode()` (or another use), after `bno086_begin()` | The IMU needs `PIN_MISO` (reset) and `PIN_MOSI` (interrupt). `bno086_begin()` returned `false`. | Free the two pins. |
+| `node_task_start: at most 2 tasks`, after `bno086_begin()` | The IMU driver needs one of the two tasks, and your app already started two. | Use at most one task of your own with the IMU. |
+
+Unplugging a GPS or an IMU gives no log line. After 3 s `gps_read()` returns `false` (no fix); the IMU driver resets the
+sensor and tries again, and `bno086_read()` returns `false` meanwhile. The IMU driver also hides the "no answer" lines
+(see [I2C](#i2c)). Recovery after an unplug has not been tried on a board yet.
+
+### Simulator only
+
+These lines come from `./node sim` and not from the board.
+
+| Message | Why | What to do |
+|---|---|---|
+| `SIM  app brake_node, node 0, drivers none, loop 10 ms, 3.0 s` | The first line: what the simulator runs. | Check app, node id, drivers and loop period. |
+| `SIM  message from node 1 channel 0 ignored: the app never called node_can_listen(1, 0)` | `sim_can_inject()` sent a message that the app did not ask for. On the board it would not arrive either. | Call `node_can_listen()` in `user_setup()`. |
+| `SIM  no simulated chip on PIN_CS2: reads give 0xFF (define sim_spi() in sim_inputs.c)` | The app talks SPI and `sim_inputs.c` has no `sim_spi()`. | Write `sim_spi()` for the chip (example 07). |
+| `SIM  ERROR: the description of channel 0 that goes over the bus differs from the one registered: ...` | The simulator's own receiver, built like the vehicle ECU, could not rebuild the channel. The run stops with exit code 3. | Should not happen. Tell the firmware lead. |
+| `node_sleep_ms() while holding node_lock(): everybody who needs the lock waits. Call node_unlock() first` | You slept (or called `node_pin_wait()`) between `node_lock()` and `node_unlock()`. Said once. | Unlock before you sleep. See [Background tasks and node_lock](#background-tasks-and-node_lock). |
+| `user_loop() ended while it still held node_lock(): call node_unlock() for every node_lock()` | A function returned with the lock held. It names the function or task. | Add the missing `node_unlock()`. |
+| `node_unlock() without node_lock() in the same place` | `node_unlock()` was called by code that did not hold the lock. | Pair every unlock with a lock in the same function. |
+| `SIM  user_loop() has run for 2 s without returning: return from it and it will be called again` | A call has run 2 simulated seconds. On the board the LED would show 3 blinks. | Use `node_millis()` instead of waiting. |
+| `user_loop() never returned: is there an endless loop?` | The code ran 5 real seconds without time passing, so the simulator stopped (exit code 2). | Find the endless loop. Wait with `node_millis()`, `node_sleep_ms()` or in a task. |
+| `task sensor never called node_sleep_ms() or node_pin_wait(): is there an endless loop?` | A task loops without sleeping. The name is the one you gave `node_task_start()`. | Sleep in the task, or wait with `node_pin_wait()`. |
+| `node_task_start: no memory for the task` | The PC could not make the task thread. | Run again. |
+| `hint: no description went out because data was due in every millisecond, so the vehicle cannot name your channels. Send less often.` | End of run. Your channels use every millisecond, so no description frame fits in. | Send less often. |
+| `hint: that is a lot for a bus shared with other nodes. Send less often.` | End of run: your node alone uses more than 20 % of the bus. | Send less often or use fewer channels. |
+| `hint: 5 received messages were dropped: user_loop() is too slow` | End of run: the receive queue (16) overflowed. | Make `user_loop()` and `user_on_can()` faster. |
+
 ## Troubleshooting
+
+These are the problems that are not a line in the log. For a line you got, see [Log messages](#log-messages).
 
 | Symptom | Likely cause and fix |
 |---|---|
@@ -506,18 +1183,13 @@ this: it stays on `node_api.h`, so the simulator can run it.
 | `no permission to open` | `sudo usermod -aG dialout $USER`, log in again. |
 | Flash refused: SWAP_BANK | The board's last update came over the air. Ask the firmware lead to unswap it. |
 | `board runs different firmware` | `./node log` found no log buffer: run `./node flash <app>` first. |
-| `user_loop() never returned` (sim) | An endless loop in your code. Time with `node_millis()` instead. |
-| `PIN_CS0 is already used by the UART` | Something else claimed the pin first: the `gps` driver (or your own `node_uart_begin`) has CS0 and CS1. Use `PIN_CS2`, or drop the driver from `APP_DRIVERS`. |
-| `I2C: no answer from address 0x48` | Wiring, pull-ups, address, or power. Did you call `node_i2c_begin()`? |
 | `APP_DRIVERS: there is no driver` / `unknown driver` | A typo in `app.cmake`. The message lists the drivers there are. |
-| `node_sleep_ms() while holding node_lock()` | Unlock before you sleep (see Background tasks). |
-| `task NAME never called node_sleep_ms()` (sim) | A task loops without sleeping. Sleep in it, or wait with `node_pin_wait()`. |
-| `node_channel N: ...` | The channel was refused. The line says why: too many bytes, a name that is too long or used twice, a table on the stack. Fix it and run again. |
-| `node_send(N): ... is not registered` | `node_channel(N, ...)` did not run or was refused. Call it in `user_setup()` and read the lines before this one. |
-| `node_send(N): 3 values given but ... has 2 fields` | One value per row of the table, no more, no less. |
-| `ignored: the app never called node_can_listen` (sim) | Call `node_can_listen()` in `user_setup()`. |
-| Messages missing on the receiver | Same table on both sides (use a shared header)? A value sent faster than every 10 ms is replaced. |
-| LED shows 3 blinks | Safe mode or stuck app: read `./node log`. |
-| Channel shows on the vehicle without names | The descriptions did not get through: you send too much (see the simulator's hint), or the node just started. They repeat by themselves. |
-| No frames seen at all | Did `node_channel()` succeed (check the log), and does `node_send()` run? `./node sim <app> --can-log FILE` shows the frames. |
 | Build error in your code | Fix the first message. Missing declarations and wrong pointer types are errors on purpose. |
+| LED shows 3 blinks | Safe mode or stuck app: read `./node log` (see [When the app crashes or hangs](#when-the-app-crashes-or-hangs)). |
+| LED blinks fast, 5 Hz | CAN failed to start. Check the bus wiring and the transceiver. |
+| No frames seen at all | Did `node_channel()` succeed (check the log), and does `node_send()` run? `./node sim <app> --can-log FILE` shows the frames. |
+| Channel shows on the vehicle without names | The descriptions did not get through: you send too much (see the simulator's hint), or the node just started. They repeat by themselves. |
+| Messages missing on the receiver | Same table on both sides (use a shared header)? A value sent faster than every 10 ms is replaced. Did the receiver call `node_can_listen()`? |
+| A value looks wrong on the vehicle | Check type and scale: a value beyond the range of the type is limited, not wrapped (see [Types](#types)). |
+| A pin reads the wrong level | No pull-up or pull-down: set `NODE_INPUT_PULLUP` or `NODE_INPUT_PULLDOWN`. A switch to GND reads low when closed. |
+| Works in the simulator, late or stuck on the board | The simulator takes no time for I2C and SPI calls. See [Is it fast enough](#is-it-fast-enough). |

@@ -9,7 +9,8 @@ node: write, simulate, build, flash and watch apps for the CAN node. Start with 
   ./node build <app>                   build the firmware for the board
   ./node flash <app> [--no-power]      build, then program the board through a Black Magic Probe
   ./node log [--once]                  show what the app logged (node_log) through the probe
-  ./node check                         test everything: sim and board build of every app, no warnings allowed
+  ./node docs [--no-open]              build the searchable docs (build/docs/index.html, one offline file) and open it
+  ./node check                         test everything: sim and board build of every app, the docs, no warnings allowed
 
 <app> is a folder name in apps, like starter, 03_wheel_speed or examples/03_wheel_speed.
 Linux, WSL and macOS. Python 3 standard library only.
@@ -618,6 +619,50 @@ def check_imu_100hz(fail):
     print("ok    telemetry_node at 100 Hz: every IMU sample sent, no gap above 15 ms (GPS on, and 40 s without GPS)")
 
 
+def docs_module():
+    sys.path.insert(0, str(TOOLS))
+    import docs
+    return docs
+
+
+def open_in_browser(path):
+    """Open a file in the browser. Never fails: if nothing can open it the path was already printed."""
+    try:
+        wsl = "microsoft" in Path("/proc/version").read_text().lower()
+    except OSError:
+        wsl = False
+    try:
+        if wsl and shutil.which("explorer.exe") and shutil.which("wslpath"):
+            win = subprocess.run(["wslpath", "-w", str(path)], stdout=subprocess.PIPE, text=True).stdout.strip()
+            subprocess.run(["explorer.exe", win])          # explorer.exe returns 1 even when it worked
+        else:
+            import webbrowser
+            webbrowser.open(Path(path).as_uri())
+    except Exception as e:
+        print(f"(could not open a browser: {e})")
+
+
+def cmd_docs(args):
+    docs = docs_module()
+    path, counts, problems = docs.write(ROOT)
+    print(f"{path}")
+    print(f"{counts['api']} API entries in {counts['groups']} groups, {counts['guide']} guide pages, "
+          f"{counts['examples']} examples, {counts['bytes'] // 1024} KB")
+    if problems:
+        print(f"note: {len(problems)} problem(s) in the sources; ./node check lists them")
+    if not args.no_open:
+        open_in_browser(path)
+
+
+def check_docs(fail):
+    docs = docs_module()
+    problems, counts = docs.check(ROOT)
+    if problems:
+        fail("docs", "\n".join(problems))
+    else:
+        print(f"ok    docs: {counts['api']} API entries documented, {counts['compiled']} examples compile")
+
+
 def cmd_check(_args):
     need("gcc")
     need("cmake")
@@ -668,6 +713,7 @@ def cmd_check(_args):
 
     check_telemetry(fail)
     check_imu_100hz(fail)
+    check_docs(fail)
 
     if failed:
         print(f"\ncheck FAILED: {len(failed)} problem(s)")
@@ -705,6 +751,9 @@ def main():
     p.add_argument("--once", action="store_true", help="print what is there now and quit")
     p.add_argument("--port", help="probe serial port (default: found automatically)")
     p.set_defaults(func=cmd_log)
+    p = sub.add_parser("docs", help="build the searchable docs and open them")
+    p.add_argument("--no-open", action="store_true", help="only build; print the path")
+    p.set_defaults(func=cmd_docs)
     sub.add_parser("check", help="test everything").set_defaults(func=cmd_check)
 
     args = ap.parse_args()
