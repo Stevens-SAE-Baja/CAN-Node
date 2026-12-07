@@ -10,9 +10,9 @@ sensors -> CAN node(s) --CAN 500k--> vehicle ECU (see the ECU repo: Stevens-SAE-
 The nodes only talk CAN. The vehicle ECU, the base station and the dashboard are in the ECU repo
 (`git@github.com:Stevens-SAE-Baja/ECU.git`).
 
-The harness has not been run on hardware yet. Expect to find bugs, and tell the firmware lead. The GPS and IMU drivers
-were proven on hardware only in their old form, inside the base firmware. As user-level drivers they have run only in
-the simulator so far.
+On 2026-12-02 `telemetry_node` ran on a real node: channels, the GPS and IMU drivers and an over-the-air update worked.
+Some parts have only run in the simulator so far; the list is in
+[What has been tested on hardware](GUIDE.md#what-has-been-tested-on-hardware).
 
 ## Quick start
 
@@ -30,16 +30,20 @@ sudo apt install gcc-arm-none-eabi cmake gcc python3
 ./node build <app>                   # build the firmware for the board
 ./node flash <app> [--no-power]      # build, then program the board through a Black Magic Probe
 ./node log [--once]                  # show what the app logged (node_log) through the probe
+./node docs [--no-open]              # build the searchable docs (guide, every API call, drivers, examples) and open them offline
 ./node check                         # test everything: host tests, sim and board build of every app, no warnings allowed
 ```
 
 The simulator needs only `gcc` and `python3`. Building needs `arm-none-eabi-gcc` and `cmake`. Flashing needs a Black
 Magic Probe on the board's SWD header.
 
-Read `GUIDE.md` to write an app. It covers the three functions an app has, recipes, channels (how an app sends its data
-to the vehicle), pins, drivers (ready-made and your own), background tasks, the rules, LED codes and troubleshooting.
+Read `GUIDE.md` to write an app, or run `./node docs` for the same guide with a search box and the reference of every
+API call. The guide has a first-sensor tutorial, a table for people who come from Arduino, the three functions an app
+has, recipes, channels (how an app sends its data to the vehicle), pins, drivers (ready-made and your own), testing
+without a board, background tasks, timing, the rules, LED codes, every log message and troubleshooting.
 
-The firmware gives an app buses and pins (I2C, SPI, UART, pulse counters, GPIO, CAN). It knows no sensors. The GPS
+The firmware gives an app buses and pins (I2C, SPI, UART, pulse counters, PWM, GPIO, CAN) and the commands that the
+vehicle sends to it. It knows no sensors. The GPS
 receiver and the IMU are drivers in `drivers`: user-level code that an app lists in `app.cmake`
 (`set(APP_DRIVERS gps bno086)`) and calls like any other code of its own.
 
@@ -50,20 +54,52 @@ Suggested workflow: one git branch per app, and run `./node check` before you op
 | Path | What |
 |---|---|
 | `node` | The command line tool (Python 3, standard library only) |
-| `GUIDE.md` | How to write an app |
-| `apps/` | Apps: `starter` (template), `telemetry_node` (default), `examples/01_blink` .. `07_spi_thermocouple` |
+| `GUIDE.md` | How to write an app (concepts, tutorial, log messages). The reference of each call is in the headers |
+| `apps/` | Apps: `starter` (template), `telemetry_node` (default), `examples/01_blink` .. `08_pwm_command` |
 | `drivers/` | Ready-made sensor drivers, user-level code that uses only `node_api.h`: `gps/` (MTK3339 on the UART), `bno086/` (IMU on I2C). `sim_device.c` in each is the simulated chip, never built into the firmware |
-| `harness/` | `Inc/node_api.h`: the whole API. `Src/`: the layer between apps and the board (`node_board.c` thread and CAN receive, `node_pins.c` pins, counters and SPI, `node_bus.c` I2C and UART, `node_common.c` log and the channel registry, `node_sched.c` which CAN frame goes next, `node_fault.c`); `sim/`: the PC simulator and host tests |
+| `harness/` | `Inc/node_api.h`: the whole API. `Src/`: the layer between apps and the board (`node_board.c` thread and CAN receive, `node_pins.c` pins, counters and SPI, `node_pwm.c` PWM, `node_bus.c` I2C and UART, `node_common.c` log and the channel registry, `node_sched.c` which CAN frame goes next, `node_fault.c`); `sim/`: the PC simulator and host tests |
 | `Core/Src/` | Board firmware: `main.c`, `app_threadx.c` (LED and thread setup), `can_if.c` (FDCAN1), `ota.c` + `ota_port.c` (CAN firmware update), `wdg.c` (watchdog) |
 | `Core/Inc/board.h` | Pin map (the I2C and UART pins; the J4 pins are in `harness/Src/node_pins.c`) |
 | `CMakeLists.txt`, `STM32H503xx_FLASH.ld` | Build and linker script |
 | `common/` | The CAN contract (see below): `Inc/can_proto.h`, `Inc/can_channels.h`, `Inc/std_channels.h` (well-known channel names), `Src/can_channels.c` (channel descriptions and value packing), `test/` (host test, `common/test/run.sh`) |
 | `cmake/` | `stm32h5_threadx.cmake` (ThreadX + HAL libraries, link, .hex/.bin, `flash`), `arm-none-eabi.cmake` |
-| `tools/` | `bmp_flash.py` (probe flasher, used by `node` and the `flash` target), `ota.py` (signing and pushing node images) |
+| `tools/` | `bmp_flash.py` (probe flasher, used by `node` and the `flash` target), `ota.py` (signing and pushing node images), `docs.py` and `docs_template.html` (build `./node docs`: they read GUIDE.md and the doc comments in the headers and write one offline HTML file, `build/docs/index.html`) |
 | `keys/` | `ota_signing_pub.pem`; the private signing key is git-ignored |
 | `third_party/` | Submodules: ThreadX, CMSIS core, cmsis-device-h5, stm32h5xx HAL |
 
 Hardware schematics are kept separately from this repo.
+
+## Documenting the API
+
+`./node docs` is generated from `GUIDE.md` and from the doc comments in `harness/Inc/node_api.h`, `harness/sim/sim.h` and
+`drivers/<name>/<name>.h`. VS Code shows the same comments when you hover over a call. If you add or change a call, write
+its comment in this format (a small subset of Doxygen):
+
+```c
+/**
+ * Read registers of an I2C device.
+ *
+ * Details in paragraphs or "- " lists. Inline `backticks` are code; names like node_i2c_begin() link by themselves.
+ *
+ * @param addr       7-bit address, 0x00..0x7F.
+ * @param[out] data  Filled with len bytes.
+ * @return true if ...; false if ... (what to do).
+ * @note One caveat.
+ * @code
+ * uint8_t who;
+ * if (node_i2c_read_regs(0x68, 0x75, &who, 1)) { node_log("id 0x%02x", (unsigned)who); }
+ * @endcode
+ * @see node_i2c_begin, node_i2c_last_error
+ */
+```
+
+The first paragraph is the one-sentence summary. Tags go in this order: text, `@param`, `@return`, `@note`, `@code`,
+`@see`. Struct members and enum values take a trailing `/**< text */`. A header starts with `/** @file ... */`, and related
+calls are grouped with `@defgroup id Title` ... `@{` ... `@}`. A plain `/* */` comment is never published.
+
+`./node check` refuses a header with an undocumented call, struct, enum, `#define` or extern, a parameter without
+`@param`, a non-void function without `@return`, an unknown `@see` name, and an `@code` example that does not compile
+(`gcc -std=gnu11 -fsyntax-only -Wall -Werror`, so examples must be self-contained).
 
 ## CAN contract
 
@@ -98,18 +134,20 @@ air). Flashing it over the probe would corrupt it. Ask the firmware lead to unsw
 ## CAN protocol
 
 Classic CAN 2.0, 500 kbit/s, 11-bit IDs, FDCAN1 on PA11 (RX) / PA12 (TX), AF9, TCAN332 transceiver, kernel clock HSE
-25 MHz, 80 % sample point. Node -> ECU only. The full contract is in `common/Inc/can_proto.h` and `can_channels.h`.
+25 MHz, 80 % sample point. Nodes send data to the ECU, and the ECU sends commands and firmware updates to a node. The
+full contract is in `common/Inc/can_proto.h` and `can_channels.h`.
 
 ID = `0x200 | type << 4 | node` (node 0..15, type 0); the heartbeat is `0x200 | node`. App channels use `0x400..0x5FF`
 and `0x700..0x70F`, see below. All frames are DLC 8, little endian.
 
 | Type | Name | Content |
 |---|---|---|
-| 0x0 | HB (every node, 1 s) | uptime ms, capability bits (`CAN_CAP_USER`), protocol version, sequence |
+| 0x0 | HB (every node, 1 s) | uptime ms, capability bits (`CAN_CAP_USER`, `CAN_CAP_CMD`), protocol version, sequence |
 | 0x1..0xF | reserved | the old fixed GPS and IMU frames and app channels, retired and unused |
 
 | IDs | Name | Content |
 |---|---|---|
+| `0x300..0x3FF` | Node COMMAND (ECU -> node) | `0x300 \| channel << 4 \| node`, command channel 0..15. 8 data bytes packed like a channel (fields one after the other, little endian, unused bytes 0). Not acknowledged, not repeated: the sender repeats a command that must hold, and the app stops when commands stop (`node_command_age_ms()`). The node's app gets it in `user_on_command()`; the heartbeat has `CAN_CAP_CMD` when the app defines it |
 | `0x400..0x5FF` | App channel DATA | `0x400 \| channel << 4 \| node`, channel 0..31. The fields of the channel packed one after the other in the order they were registered, at most 8 bytes, unused bytes 0. At most one frame per channel per 10 ms |
 | `0x700..0x70F` | App channel DESC | `0x700 \| node`. The description of a channel (name, fields with names, units, types, scales) in pieces of 5 bytes, repeated for ever, lowest priority on the bus |
 
@@ -178,8 +216,10 @@ The Black Magic Probe needs `set mem inaccessible-by-default off` in gdb before 
   from the GPS TX, 9600 baud. The node's I2C2 SDA is PB13 (not PB12). J4 pins 4-6 are the SPI pins (`node_spi_*`, bit
   banged, up to 1 MHz).
 - **Pins.** Header J4 pins 4..9 are PB3..PB8, called `PIN_SCK`, `PIN_MISO`, `PIN_MOSI`, `PIN_CS0`, `PIN_CS1`, `PIN_CS2`.
-  Each is free until a GPIO use, a pulse counter, SPI or the UART claims it; a second claim fails with a log line. All six
-  can count pulses (EXTI3..EXTI8, falling edge).
+  Each is free until a GPIO use, a pulse counter, PWM, SPI or the UART claims it; a second claim fails with a log line. All six
+  can count pulses (EXTI3..EXTI8, falling edge). Five can make PWM (`node_pwm_*`): PB4 and PB7 on TIM1, PB5 and PB6 on
+  TIM3, PB8 on LPTIM2; pins of one timer share a frequency (1 Hz to 100 kHz, 30 Hz on PB8). The timer kernel clocks are
+  250 MHz (APB dividers 1), LPTIM2's is set to PCLK1.
 - **I2C.** `node_i2c_*` uses I2C2 on header J5: PB13 = SDA, PB10 = SCL (AF4), external 4.7 k pull-ups, 100 or 400 kHz.
   Clock stretching is allowed; a stuck bus is recovered (clock out, STOP, peripheral reset) at `node_i2c_begin()` and
   after a bus error.

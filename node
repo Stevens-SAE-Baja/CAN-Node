@@ -9,7 +9,8 @@ node: write, simulate, build, flash and watch apps for the CAN node. Start with 
   ./node build <app>                   build the firmware for the board
   ./node flash <app> [--no-power]      build, then program the board through a Black Magic Probe
   ./node log [--once]                  show what the app logged (node_log) through the probe
-  ./node check                         test everything: sim and board build of every app, no warnings allowed
+  ./node docs [--no-open]              build the searchable docs (build/docs/index.html, one offline file) and open it
+  ./node check                         test everything: sim and board build of every app, the docs, no warnings allowed
 
 <app> is a folder name in apps, like starter, 03_wheel_speed or examples/03_wheel_speed.
 Linux, WSL and macOS. Python 3 standard library only.
@@ -523,6 +524,50 @@ def check_sim_tasks(fail):
         print("ok    sim tasks and node_lock behave")
 
 
+def check_sim_command(fail):
+    """Node commands and PWM in the simulator: delivery, node_command_age_ms, the channel range, the heartbeat
+    capability bit, the --can-log frame, and the PWM pin rules and duty."""
+    exe = BUILD / "sim" / "test_command"
+    r = run(["gcc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-fsanitize=address,undefined", "-pthread",
+             "-DCAN_NODE_ID=5", "-DAPP_LOOP_MS=10", "-I", HARNESS / "Inc", "-I", ROOT / "common" / "Inc",
+             "-I", HARNESS / "sim", HARNESS / "sim" / "test_command.c", HARNESS / "sim" / "sim.c",
+             *SHARED_SOURCES, "-lm", "-o", exe])
+    if r.returncode != 0 or r.stdout.strip():
+        fail("test_command (build)", r.stdout)
+        return
+    log = BUILD / "sim" / "test_command.can"
+    r = run([exe, "--seconds", "1.5", "--can-log", log])
+    lines = [m.group(1) for m in re.finditer(r"LOG  (.*)", r.stdout)]
+    rows = [x.split() for x in log.read_text().splitlines()] if log.is_file() else []
+    want = [
+        "age before: ch3 4294967295 ch15 4294967295 ch16 4294967295",
+        "pwm: sck 0 cs0 1 mosi-other-hz 0 mosi 1 cs2-slow 0 cs2 1 miso-fast 0",
+        "pwm: again 1 other-timer 1 gpio 0 spi 0 write-sck 0",
+        "duty: 1 1.00",
+        "duty low: 0.00",
+        "duty nan: 0.00",
+        "duty quarter: 0.25, cs1 0.00, sck 0.00",
+        "command ch 3 first 1 last 8 age 0",
+        "age at 250: ch3 150 ch4 4294967295",
+        "command ch 3 first 3 last 10 age 0",
+        "age at 350: ch3 50 ch4 4294967295",
+    ]
+    texts = " | ".join(lines)
+    ok = r.returncode == 0 and [x for x in lines if x in want] == want
+    for needle in ("PIN_SCK has no PWM", "needs hz 30..100000", "needs hz 1..100000",
+                   "PIN_MOSI shares a timer with PIN_CS0, which runs at 1000 Hz: use the same frequency",
+                   "PIN_CS0 is already used by PWM", "PIN_CS1 is already used by PWM", "PIN_SCK: node_pwm_begin() first"):
+        ok = ok and needle in texts
+    ok = ok and "sim_command gave channel 16" in r.stdout
+    ok = ok and [x for x in rows if x[1] == "335"] == [["100", "335", "0102030405060708"], ["300", "335", "030405060708090a"]]
+    hb = [x for x in rows if x[1] == "205"]
+    ok = ok and hb and all(int(x[2][8:10], 16) & 0x08 for x in hb)         # CAN_CAP_CMD in the heartbeat
+    if not ok:
+        fail("test_command", r.stdout[-2500:] + "\n" + "\n".join(" ".join(x) for x in rows[:6]))
+    else:
+        print("ok    test_command: node commands, command age, channel range, heartbeat bit, PWM rules and duty")
+
+
 def check_sched(fail):
     """node_sched.c with 32 channels: heartbeat before data, round robin among the due channels, the DESC pacing."""
     exe = BUILD / "sim" / "test_sched"
@@ -618,6 +663,50 @@ def check_imu_100hz(fail):
     print("ok    telemetry_node at 100 Hz: every IMU sample sent, no gap above 15 ms (GPS on, and 40 s without GPS)")
 
 
+def docs_module():
+    sys.path.insert(0, str(TOOLS))
+    import docs
+    return docs
+
+
+def open_in_browser(path):
+    """Open a file in the browser. Never fails: if nothing can open it the path was already printed."""
+    try:
+        wsl = "microsoft" in Path("/proc/version").read_text().lower()
+    except OSError:
+        wsl = False
+    try:
+        if wsl and shutil.which("explorer.exe") and shutil.which("wslpath"):
+            win = subprocess.run(["wslpath", "-w", str(path)], stdout=subprocess.PIPE, text=True).stdout.strip()
+            subprocess.run(["explorer.exe", win])          # explorer.exe returns 1 even when it worked
+        else:
+            import webbrowser
+            webbrowser.open(Path(path).as_uri())
+    except Exception as e:
+        print(f"(could not open a browser: {e})")
+
+
+def cmd_docs(args):
+    docs = docs_module()
+    path, counts, problems = docs.write(ROOT)
+    print(f"{path}")
+    print(f"{counts['api']} API entries in {counts['groups']} groups, {counts['guide']} guide pages, "
+          f"{counts['examples']} examples, {counts['bytes'] // 1024} KB")
+    if problems:
+        print(f"note: {len(problems)} problem(s) in the sources; ./node check lists them")
+    if not args.no_open:
+        open_in_browser(path)
+
+
+def check_docs(fail):
+    docs = docs_module()
+    problems, counts = docs.check(ROOT)
+    if problems:
+        fail("docs", "\n".join(problems))
+    else:
+        print(f"ok    docs: {counts['api']} API entries documented, {counts['compiled']} examples compile")
+
+
 def cmd_check(_args):
     need("gcc")
     need("cmake")
@@ -649,6 +738,7 @@ def cmd_check(_args):
     check_sched(fail)
     check_can_log(fail)
     check_sim_tasks(fail)
+    check_sim_command(fail)
     for app in all_apps():
         cfg = read_settings(app)
         exe, warnings = build_sim(app, cfg)
@@ -668,6 +758,7 @@ def cmd_check(_args):
 
     check_telemetry(fail)
     check_imu_100hz(fail)
+    check_docs(fail)
 
     if failed:
         print(f"\ncheck FAILED: {len(failed)} problem(s)")
@@ -705,6 +796,9 @@ def main():
     p.add_argument("--once", action="store_true", help="print what is there now and quit")
     p.add_argument("--port", help="probe serial port (default: found automatically)")
     p.set_defaults(func=cmd_log)
+    p = sub.add_parser("docs", help="build the searchable docs and open them")
+    p.add_argument("--no-open", action="store_true", help="only build; print the path")
+    p.set_defaults(func=cmd_docs)
     sub.add_parser("check", help="test everything").set_defaults(func=cmd_check)
 
     args = ap.parse_args()

@@ -1,6 +1,8 @@
 /* Host test of common/Src/can_channels.c (includes the .c to reach the static CRC). Build and run: common/test/run.sh */
 #include "../Src/can_channels.c"
 
+#include "can_proto.h"
+
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -389,6 +391,15 @@ static void test_fuzz(void)
     }
 }
 
+static void test_node_commands(void)
+{
+    /* node commands (can_proto.h) */
+    assert(can_cmd_id(0, 0) == 0x300 && can_cmd_id(15, 15) == 0x3FF && can_cmd_id(2, 5) == 0x325);
+    assert(can_cmd_channel(0x325) == 2 && can_cmd_node(0x325) == 5);
+    assert(can_is_cmd_id(0x300) && can_is_cmd_id(0x3FF) && !can_is_cmd_id(0x2FF) && !can_is_cmd_id(0x400));
+    assert(!can_ch_is_data(0x300) && !can_is_data_id(0x300));
+}
+
 int main(void)
 {
     test_crc();
@@ -398,6 +409,7 @@ int main(void)
     test_pieces();
     test_values();
     test_fuzz();
+    test_node_commands();
     puts("can_channels: all tests passed");
     return 0;
 }

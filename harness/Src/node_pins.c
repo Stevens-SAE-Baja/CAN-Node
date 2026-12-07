@@ -1,6 +1,6 @@
 /*
  * Header J4 on the board: pins PB3..PB8 (node_pin_*), the pulse counter and SPI (bit-banged). The UART takes
- * PIN_CS0 / PIN_CS1 in node_bus.c. A pin has one use at a time (enum node_pin_use in node_board.h): the pin calls
+ * PIN_CS0 / PIN_CS1 in node_bus.c, PWM takes pins in node_pwm.c. A pin has one use at a time (enum node_pin_use in node_board.h): the pin calls
  * claim it, so two features never fight over one pin, and the log says who has it.
  */
 #include "main.h"
@@ -28,7 +28,7 @@ static const struct {
     { GPIO_PIN_8, "PIN_CS2" },
 };
 
-static const char *const use_name[] = { "nothing", "node_pin_mode()", "the pulse counter", "SPI", "the UART" };
+static const char *const use_name[] = { "nothing", "node_pin_mode()", "the pulse counter", "SPI", "the UART", "PWM" };
 
 static struct {
     uint8_t use;                                /* enum node_pin_use */
@@ -75,6 +75,18 @@ bool node_pin_claim(enum node_pin pin, enum node_pin_use use)
     }
     pin_st[pin].use = (uint8_t)use;
     return true;
+}
+
+void node_pin_release(enum node_pin pin, enum node_pin_use use)
+{
+    if ((uint32_t)pin < NODE_PIN_COUNT && pin_st[pin].use == (uint8_t)use) {
+        pin_st[pin].use = PIN_FREE;
+    }
+}
+
+const char *node_pin_name(enum node_pin pin)
+{
+    return ((uint32_t)pin < NODE_PIN_COUNT) ? pin_tab[pin].name : "bad pin";
 }
 
 static void pin_config(uint32_t pin, uint32_t mode, uint32_t pull)

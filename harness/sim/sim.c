@@ -45,6 +45,9 @@
 #define TASK_STACK_BYTES    (1024U * 1024U)
 #define TASK_NAME_MAX       15U
 #define MAX_DEVICES         8U
+#define PWM_HZ_MIN          1U          /* like the board: harness/Src/node_pwm.c */
+#define PWM_HZ_MIN_LPTIM    30U         /* PIN_CS2 */
+#define PWM_HZ_MAX          100000U
 #define COUNTER_MAX_GAP_US  500000U
 #define STACK_NEAR_BYTES    (256U * 1024U)  /* a table this close to the caller's stack counts as being on it */
 
@@ -104,6 +107,14 @@ static void finish(void) __attribute__((noreturn));
 void __attribute__((weak)) user_on_can(const struct node_can_msg *msg)
 {
     (void)msg;
+}
+
+/* Declared weak and never defined here: NULL when the app has no handler, as on the board (see node_board.c). */
+extern void user_on_command(const struct node_command *cmd) __attribute__((weak));
+
+bool node_port_has_command_handler(void)
+{
+    return user_on_command != NULL;
 }
 
 static void hang_handler(int sig)
@@ -445,7 +456,8 @@ static void put_heartbeat(void)
     uint8_t d[8] = {0};
 
     can_proto_put_u32le(&d[0], now_ms);
-    d[4] = (node_channels_registered() != 0U) ? CAN_CAP_USER : 0U;
+    d[4] = (uint8_t)(((node_channels_registered() != 0U) ? CAN_CAP_USER : 0U) |
+                     (node_port_has_command_handler() ? CAN_CAP_CMD : 0U));
     d[5] = CAN_DATA_PROTO_VER;
     d[6] = hb_seq++;
     node_sched_put_heartbeat(d);
@@ -563,6 +575,62 @@ void sim_can_inject(uint8_t from_node, uint8_t channel, const uint8_t data[8])
     rx_head++;
 }
 
+/* node commands from the vehicle */
+
+static uint32_t cmd_last_ms[NODE_COMMAND_CH_MAX + 1U];
+static uint32_t cmd_seen;               /* bit c set = a command has arrived on channel c */
+static bool cmd_ignored_said;
+
+bool __attribute__((weak)) sim_command(uint32_t ms, struct node_command *cmd)
+{
+    (void)ms; (void)cmd;
+    return false;
+}
+
+uint32_t node_command_age_ms(uint32_t channel)
+{
+    if (channel > NODE_COMMAND_CH_MAX || (cmd_seen & (1UL << channel)) == 0U) {
+        return UINT32_MAX;
+    }
+    return now_ms - cmd_last_ms[channel];
+}
+
+/* Once per loop, like the board's ring: ask the hook, log the frame, deliver to the app. */
+static void deliver_command(void)
+{
+    struct node_command c;
+
+    memset(&c, 0, sizeof(c));
+    if (!sim_command(now_ms, &c)) {
+        return;
+    }
+    if (c.channel > NODE_COMMAND_CH_MAX) {
+        say("SIM", "sim_command gave channel %u: command channels are 0..%u, the command is dropped",
+            (unsigned)c.channel, (unsigned)NODE_COMMAND_CH_MAX);
+        return;
+    }
+    cmd_last_ms[c.channel] = now_ms;
+    cmd_seen |= 1UL << c.channel;
+    if (can_log != NULL) {              /* the frame as the ECU sent it: 0x300 | channel << 4 | this node */
+        fprintf(can_log, "%u %03x ", (unsigned)now_ms, (unsigned)can_cmd_id(c.channel, CAN_NODE_ID));
+        for (size_t i = 0; i < 8U; i++) {
+            fprintf(can_log, "%02x", c.data[i]);
+        }
+        fputc('\n', can_log);
+    }
+    if (user_on_command == NULL) {
+        if (!cmd_ignored_said) {
+            cmd_ignored_said = true;
+            say("SIM", "a command arrived, but the app does not define user_on_command(): it is ignored");
+        }
+        return;
+    }
+    enter_user("user_on_command");
+    user_on_command(&c);
+    drop_lock_if_held("user_on_command");
+    leave_user();
+}
+
 static void deliver_rx(void)
 {
     static uint32_t drops_logged_ms;
@@ -580,6 +648,7 @@ static void deliver_rx(void)
         drop_lock_if_held("user_on_can");
         leave_user();
     }
+    deliver_command();
 }
 
 uint32_t node_id(void)
@@ -602,7 +671,7 @@ void sim_device_add(const struct sim_device *dev)
 
 /* ---- pins ---- */
 
-enum pin_use { USE_NONE, USE_GPIO, USE_COUNTER, USE_SPI_CS, USE_SPI_BUS, USE_UART };
+enum pin_use { USE_NONE, USE_GPIO, USE_COUNTER, USE_SPI_CS, USE_SPI_BUS, USE_UART, USE_PWM };
 
 static struct {
     enum pin_use       use;
@@ -632,6 +701,7 @@ static const char *use_name(enum pin_use use)
     case USE_SPI_CS:
     case USE_SPI_BUS:   return "SPI";
     case USE_UART:      return "the UART";
+    case USE_PWM:       return "PWM";
     default:            return "node_pin_mode()";
     }
 }
@@ -1232,6 +1302,80 @@ void node_led_auto(void)
     }
 }
 
+
+/* ---- PWM: the same rules as harness/Src/node_pwm.c, the duty is only stored ---- */
+
+enum { PWM_TIM1, PWM_TIM3, PWM_LPTIM2, PWM_TIMERS, PWM_NONE = 0xFF };
+
+/* The timer of each pin: pins on one timer share one frequency. PIN_SCK has none. */
+static const uint8_t pwm_timer[NODE_PIN_COUNT] = {
+    [PIN_SCK] = PWM_NONE, [PIN_MISO] = PWM_TIM1, [PIN_MOSI] = PWM_TIM3, [PIN_CS0] = PWM_TIM3, [PIN_CS1] = PWM_TIM1,
+    [PIN_CS2] = PWM_LPTIM2,
+};
+
+static struct {
+    bool  on;
+    float duty;
+} pwm[NODE_PIN_COUNT];
+static uint32_t pwm_hz[PWM_TIMERS];
+
+float sim_pwm_duty(enum node_pin pin)
+{
+    return ((unsigned)pin < (unsigned)NODE_PIN_COUNT && pwm[pin].on) ? pwm[pin].duty : 0.0f;
+}
+
+bool node_pwm_begin(enum node_pin pin, uint32_t hz)
+{
+    uint32_t t, hz_min;
+    bool was_on;
+
+    if (!pin_valid(pin)) {
+        return false;
+    }
+    t = pwm_timer[pin];
+    if (t == PWM_NONE) {
+        node_log("%s has no PWM: use PIN_MISO, PIN_MOSI, PIN_CS0, PIN_CS1 or PIN_CS2", pin_names[pin]);
+        return false;
+    }
+    hz_min = (t == PWM_LPTIM2) ? PWM_HZ_MIN_LPTIM : PWM_HZ_MIN;
+    if (hz < hz_min || hz > PWM_HZ_MAX) {
+        node_log("node_pwm_begin: %s needs hz %u..%u", pin_names[pin], (unsigned)hz_min, (unsigned)PWM_HZ_MAX);
+        return false;
+    }
+    if (pwm[pin].on && pwm_hz[t] == hz) {
+        return true;
+    }
+    for (enum node_pin p = PIN_SCK; p < NODE_PIN_COUNT; p++) {
+        if (p != pin && pwm_timer[p] == t && pwm[p].on && pwm_hz[t] != hz) {
+            node_log("%s shares a timer with %s, which runs at %u Hz: use the same frequency", pin_names[pin],
+                     pin_names[p], (unsigned)pwm_hz[t]);
+            return false;
+        }
+    }
+    was_on = pwm[pin].on;
+    if (!claim(pin, USE_PWM)) {
+        return false;
+    }
+    pwm_hz[t] = hz;
+    pwm[pin].on = true;
+    pwm[pin].duty = 0.0f;
+    if (!was_on) {
+        say("PIN", "%s = PWM %u Hz, duty 0", pin_names[pin], (unsigned)hz);
+    }
+    return true;
+}
+
+bool node_pwm_write(enum node_pin pin, float duty)
+{
+    if ((unsigned)pin >= (unsigned)NODE_PIN_COUNT || !pwm[pin].on) {
+        if ((unsigned)pin < (unsigned)NODE_PIN_COUNT) {
+            warn_once(pin, "node_pwm_begin() first");
+        }
+        return false;
+    }
+    pwm[pin].duty = !(duty > 0.0f) ? 0.0f : ((duty > 1.0f) ? 1.0f : duty);
+    return true;
+}
 
 /* ---- time ---- */
 

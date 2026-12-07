@@ -29,6 +29,8 @@ void node_port_log_line(const char *line, size_t len);      /* one line without 
 void node_port_can_send(uint32_t channel, const uint8_t data[8]);
 /* A channel was registered (the simulator prints a line; the board does nothing). */
 void node_port_channel_added(uint32_t channel);
+/* true = the app defines user_on_command(): the heartbeat then has CAN_CAP_CMD (a weak reference, see node_board.c). */
+bool node_port_has_command_handler(void);
 /* true = p..p+len lies in flash or in static data (not on a stack): a table the node may keep a pointer to. */
 bool node_port_is_static(const void *p, size_t len);
 /* Short exclusive section (interrupts off on the board): registry changes. Never log inside. */
