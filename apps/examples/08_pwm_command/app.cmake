@@ -1,0 +1,2 @@
+set(APP_NODE_ID 2)
+set(APP_LOOP_MS 10)

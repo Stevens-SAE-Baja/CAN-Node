@@ -11,7 +11,8 @@ the reference.
 **Reading order.** To learn: [Setup](#setup), [First 5 minutes](#first-5-minutes), the
 [Tutorial](#tutorial-your-first-sensor-node), [The three functions](#the-three-functions),
 [Coming from Arduino](#coming-from-arduino). To build: [Recipes](#recipes),
-[Channels](#channels-getting-your-data-to-the-vehicle), [Pins](#pins), [Drivers](#drivers),
+[Channels](#channels-getting-your-data-to-the-vehicle), [Commands from the vehicle](#commands-from-the-vehicle),
+[Pins](#pins), [PWM](#pwm-motors-leds-servos), [Drivers](#drivers),
 [Testing without a board](#testing-without-a-board), [Background tasks](#background-tasks-and-node_lock),
 [Is it fast enough](#is-it-fast-enough). To look things up: [All the calls](#all-the-calls), [Rules](#rules),
 [RAM and flash](#ram-and-flash), [LED](#led-d2), [crashes](#when-the-app-crashes-or-hangs),
@@ -43,7 +44,8 @@ send your own data next to the GPS and IMU, copy `apps/telemetry_node` and add a
 
 On 2026-12-02 `telemetry_node` ran on a real node: channels reached the vehicle ECU and the dashboard, the GPS and IMU
 drivers worked (so the UART, I2C, pin and background task calls they use did too), and the node was updated over the
-air. Not tried on a board yet, only in the simulator: SPI, pulse counters, `node_can_listen`, recovery after unplugging
+air. Not tried on a board yet, only in the simulator: SPI, pulse counters, `node_can_listen`, commands from the vehicle
+(`user_on_command`, `node_command_age_ms`), hardware PWM (`node_pwm_begin`, `node_pwm_write`), recovery after unplugging
 the GPS or the IMU, crash recovery and safe mode. The SD card recorder on the vehicle ECU is not tested either. If you
 find a problem, tell the firmware lead.
 
@@ -416,10 +418,12 @@ void user_loop(void);                               /* every APP_LOOP_MS */
 void user_on_can(const struct node_can_msg *msg);   /* optional: a message you listen to arrived */
 ```
 
-All three run in one thread, one at a time. Your variables need no locking (background tasks are the exception, see
+There is one more optional function, `user_on_command()`: the vehicle sent this node a command (see [Commands from the
+vehicle](#commands-from-the-vehicle)). All of them run in one thread, one at a time. Your variables need no locking (background tasks are the exception, see
 below).
 
-Each period the node first calls `user_on_can()` for every message that is waiting, then `user_loop()`. If your loop
+Each period the node first calls `user_on_can()` for every message that is waiting, then `user_on_command()` for every
+command that is waiting, then `user_loop()`. If your loop
 takes longer than the period, the missed calls are skipped and the next one comes a full period later (no catching up).
 
 Settings are in `apps/my_app/app.cmake`:
@@ -620,6 +624,71 @@ and `examples/05_two_nodes` do this with `wheel_channel.h`. `node_get_f32`, `nod
 raw bytes without a table. You cannot listen to your own node id, and messages you did not ask for are never delivered.
 Up to 15 received messages can wait on the board (16 in the simulator) for the next `user_on_can()` round; more are dropped and the log says so.
 
+## Commands from the vehicle
+
+A command is how the vehicle tells a node to do something: set a motor speed, switch a relay, change a setting. It
+is 8 data bytes on one of 16 command channels, 0 to 15. It goes from the vehicle ECU to one node (the node id is in the
+CAN ID). It is the opposite way round to a channel: a channel carries your data to the vehicle, a command carries a
+request to you. The base firmware lets only the commands for your node id through. You do not call
+`node_can_listen()` for them.
+
+You write one function to receive them:
+
+```c
+static const struct node_field motor_cmd[] = { { "speed", "", NODE_F32, 0 } };   /* one float: -1 .. 1 */
+static float commanded;
+
+void user_on_command(const struct node_command *cmd)    /* cmd->channel 0..15, cmd->data 8 bytes */
+{
+    if (cmd->channel == 0) {
+        commanded = (float)node_get(motor_cmd, 1, cmd->data, 0);
+    }
+}
+```
+
+It runs in the app thread, right before `user_loop()`, like `user_on_can()`, so your variables need no locking. Up to 7
+commands can wait for the next round; more are lost and the log says so.
+
+**The data is packed like a channel.** The fields are one after the other, little endian, unused bytes 0. So you decode
+them with `node_get()` and a field table, and the sender uses the same table to pack them. The vehicle `cmd` service does
+not know your table: you give it the 8 bytes as 16 hex digits. `0000803f00000000` is the float 1.0 followed by 4 zero
+bytes.
+
+**A command is sent once.** It is not acknowledged and not repeated. A sender that needs the node to keep doing
+something (keep the motor turning) sends the command again and again, for example 20 times a second. The node then has
+to treat a command that stops coming as "stop". That is the deadman pattern, and `node_command_age_ms(channel)` is
+made for it:
+
+```c
+void user_loop(void)
+{
+    if (node_command_age_ms(0) > 500) {         /* no command on channel 0 for 500 ms, or never */
+        stop_the_motor();
+    }
+}
+```
+
+`node_command_age_ms()` gives the milliseconds since the last command on that channel. It gives `UINT32_MAX` if there has
+been none since power-up, or if the channel is not 0 to 15. So "age is more than the timeout" also means stop before the
+first command. Always do this for anything that moves or heats. A lost radio link or a crashed laptop must never leave a
+motor running.
+
+**How to send one.** On the vehicle ECU there is a UDP service on port 4210. The line is `cmd <node> <channel> <16 hex
+digits>`. From a PC on the vehicle network:
+
+```sh
+echo -n "cmd 2 0 0000803f00000000" | nc -u -w1 192.168.1.51 4210      # node 2, channel 0, speed 1.0
+echo -n "cmd 2 0 000000bf00000000" | nc -u -w1 192.168.1.51 4210      # speed -0.5
+```
+
+The ECU repo has `tools/node_cmd.py`, which packs the values and repeats the command for you. See the ECU repo README for
+its options. The node only takes commands if its app defines `user_on_command()`: the heartbeat then has the capability
+bit `CAN_CAP_CMD`, so the ECU knows. The wire format is in `common/Inc/can_proto.h`, "Node commands".
+
+To try your app without a vehicle, define `sim_command()` in `sim_inputs.c`. It is asked once per loop and returns the
+command to deliver (see [Testing without a board](#testing-without-a-board)). `examples/08_pwm_command` does this.
+Commands have not been tried on a real node yet.
+
 ## Pins
 
 | Header | Pin | Signal | Free for | Taken by the ready drivers |
@@ -627,27 +696,104 @@ Up to 15 received messages can wait on the board (16 in the simulator) for the n
 | J4 | 1 | 12 V battery (raw) | nothing: never connect it to a node pin | |
 | J4 | 2, 10 | GND | | |
 | J4 | 3 | 3V3 | | |
-| J4 | 4 | SCK (`PIN_SCK`, PB3) | pin, counter, SPI clock | |
-| J4 | 5 | MISO (`PIN_MISO`, PB4) | pin, counter, SPI data in | `bno086`: RST, an output |
-| J4 | 6 | MOSI (`PIN_MOSI`, PB5) | pin, counter, SPI data out | `bno086`: INT, an input with pull-up |
-| J4 | 7 | CS0 (`PIN_CS0`, PB6) | pin, counter, SPI chip select, UART TX | `gps`: UART TX |
-| J4 | 8 | CS1 (`PIN_CS1`, PB7) | pin, counter, SPI chip select, UART RX | `gps`: UART RX |
-| J4 | 9 | CS2 (`PIN_CS2`, PB8) | pin, counter, SPI chip select | |
+| J4 | 4 | SCK (`PIN_SCK`, PB3) | pin, counter, SPI clock (no PWM) | |
+| J4 | 5 | MISO (`PIN_MISO`, PB4) | pin, counter, PWM, SPI data in | `bno086`: RST, an output |
+| J4 | 6 | MOSI (`PIN_MOSI`, PB5) | pin, counter, PWM, SPI data out | `bno086`: INT, an input with pull-up |
+| J4 | 7 | CS0 (`PIN_CS0`, PB6) | pin, counter, PWM, SPI chip select, UART TX | `gps`: UART TX |
+| J4 | 8 | CS1 (`PIN_CS1`, PB7) | pin, counter, PWM, SPI chip select, UART RX | `gps`: UART RX |
+| J4 | 9 | CS2 (`PIN_CS2`, PB8) | pin, counter, PWM, SPI chip select | |
 | J5 | 1 | 3V3 | | |
 | J5 | 2, 3 | SDA, SCL | I2C (its own pins: no conflict with J4) | `bno086`: I2C at 400 kHz |
 | J5 | 4 | GND | | |
 
 - All pins are 3.3 V only. Never connect 5 V or 12 V. J4 pin 1 is the raw battery voltage.
-- Every pin is free until something claims it: `node_pin_mode()`, a pulse counter, SPI (the three data pins and a chip
-  select) or the UART (CS0 and CS1). Claiming a pin that something else uses gives `false` and a log line like
+- Every pin is free until something claims it: `node_pin_mode()`, a pulse counter, PWM, SPI (the three data pins and a
+  chip select) or the UART (CS0 and CS1). Claiming a pin that something else uses gives `false` and a log line like
   `PIN_CS0 is already used by the UART`. Fix it by choosing other pins or dropping the other use.
 - `node_pin_mode()` may change a pin you already set up with `node_pin_mode()`.
 - There are no analog inputs. Use an I2C or SPI ADC (see example 04, it also shows a voltage divider).
 - `node_counter_begin/_hz/_read`: counts pulses in the background (pull-up on, falling edges).
+- `node_pwm_begin(pin, hz)` and `node_pwm_write(pin, duty)`: PWM for motors, LEDs and servos, see [PWM](#pwm-motors-leds-servos).
 - `node_i2c_begin(100000)` or `400000`. All devices on the bus share the speed. 7-bit addresses.
 - `node_spi_begin(cs, hz, mode)` once per chip. Each chip has its own speed (10 kHz to 1 MHz) and mode 0..3.
 - `node_uart_begin(baud)`: 8N1, 1200 to 921600 baud. Reading never waits: bytes wait in a 512 byte ring buffer for you
   (511 of them fit, see [Is it fast enough](#is-it-fast-enough)).
+
+## PWM: motors, LEDs, servos
+
+PWM is a square wave with a fixed frequency. The duty is the fraction of each period that the pin is high: 0.25 means
+high for a quarter of the time. A motor, an LED or a heater sees the average, so the duty sets its power. A hardware
+timer makes the wave, so your app only sets the duty. Start a pin once, then change the duty as often as you want:
+
+```c
+void user_setup(void) { node_pwm_begin(PIN_CS0, 1000); }          /* 1 kHz on PB6, starts at duty 0 (low) */
+void user_loop(void)  { node_pwm_write(PIN_CS0, 0.25f); }         /* 0.0 .. 1.0 */
+```
+
+Five of the six J4 pins can do it. Each one is the output of a timer:
+
+| Pin | Pad | Timer | Shares its frequency with |
+|---|---|---|---|
+| `PIN_MISO` | PB4 | TIM1 channel 2 | `PIN_CS1` |
+| `PIN_CS1` | PB7 | TIM1 channel 1 | `PIN_MISO` |
+| `PIN_MOSI` | PB5 | TIM3 channel 2 | `PIN_CS0` |
+| `PIN_CS0` | PB6 | TIM3 channel 3 | `PIN_MOSI` |
+| `PIN_CS2` | PB8 | LPTIM2 channel 1 | nobody |
+| `PIN_SCK` | PB3 | none | no PWM on this pin |
+
+- **Two pins on the same timer have the same frequency.** The second `node_pwm_begin()` with another frequency fails and
+  the log says which pin set it. The same frequency is fine, and each pin has its own duty. Pins on different timers
+  are free of each other.
+- **Frequency:** 1 Hz to 100 kHz (30 Hz to 100 kHz on `PIN_CS2`, its counter is too short for less). The timer counts the
+  250 MHz clock. The node picks the prescaler that gives the most steps, so the duty has up to 65535 steps (12500 at
+  20 kHz, 2500 at 100 kHz). Duty 0 (always low) and duty 1 (always high) are exact. The real frequency can be a tiny bit
+  off the one you ask for.
+- **A new duty is loaded at the end of the current period,** so a pulse is never cut short. At 20 kHz that is 50 us. At
+  1 Hz it can take a second. A write is a few register writes: calling it every loop is fine.
+- **The pin is then used by PWM alone.** The pin calls, the counter, SPI and the UART refuse it, and PWM refuses a pin they
+  use. The log names who has it. SPI needs `PIN_SCK`, `PIN_MISO` and `PIN_MOSI`, so a PWM on `PIN_MISO` or `PIN_MOSI` rules
+  SPI out.
+- **Current:** a pin gives a few mA. Drive a motor, a big LED or a servo supply through a driver or a transistor.
+
+### A DC motor on a DRV8871
+
+The DRV8871 is a small H-bridge (up to 3.6 A). It has two inputs, IN1 and IN2, and no enable pin:
+
+| IN1 | IN2 | Motor |
+|---|---|---|
+| PWM | low | forward, speed = duty |
+| low | PWM | reverse, speed = duty |
+| low | low | coast (spins down freely) |
+| high | high | brake (shorts the motor) |
+
+Wire IN1 to `PIN_CS2` (J4 pin 9) and IN2 to `PIN_CS1` (J4 pin 8), the driver's supply to the motor battery, and the
+grounds together. Keep the other input at duty 0 while you PWM one, and switch the side that goes off first:
+
+```c
+#define IN1  PIN_CS2
+#define IN2  PIN_CS1
+
+void user_setup(void)
+{
+    node_pwm_begin(IN1, 20000);                 /* 20 kHz is above what you can hear */
+    node_pwm_begin(IN2, 20000);                 /* different timers, so the frequencies need not match */
+}
+
+void drive(float speed)                         /* -1 (full reverse) .. 1 (full forward) */
+{
+    if (speed > 0.0f) {
+        node_pwm_write(IN2, 0.0f);
+        node_pwm_write(IN1, speed);
+    } else {
+        node_pwm_write(IN1, 0.0f);
+        node_pwm_write(IN2, -speed);
+    }
+}
+/* Brake: node_pwm_write(IN1, 1.0f); node_pwm_write(IN2, 1.0f); */
+```
+
+`examples/08_pwm_command` is this driver with the speed taken from a command, and a 500 ms deadman. PWM has not been tried
+on a real node yet: the first time, run the motor without a load and look at the pins with a scope.
 
 ## Drivers
 
@@ -748,6 +894,8 @@ firmware. Define only the hooks you need; each has a default. The full descripti
 | `sim_every_ms(ms)` | a script, called once per simulated millisecond | nothing |
 | `sim_can_inject(from_node, channel, data)` | another node sends a message (call it from `sim_every_ms`) | not used |
 | `sim_pin_mode(pin)`, `sim_pin_output(pin, &level)` | read back what the app set on a pin | |
+| `sim_command(ms, &cmd)` | a command from the vehicle, once per loop: return true and fill `cmd` (example 08) | none |
+| `sim_pwm_duty(pin)` | read back the duty the app set on a PWM pin, to model a motor (call it from `sim_every_ms`) | |
 
 An app that listens to another node, tested with no second node. The app lights the LED above 10 km/h when node 1 sends
 its speed on channel 0:
@@ -809,6 +957,13 @@ void sim_every_ms(uint32_t ms)
 
 `sim_can_inject` takes the raw 8 bytes of the frame, laid out as the channel's fields say. A message is delivered only if
 the app called `node_can_listen()` for it.
+
+Commands from the vehicle are tested the same way. `sim_command()` is asked once per loop. It fills the command and
+returns true to deliver it: the app gets it in `user_on_command()`, and `node_command_age_ms()` counts from then. With
+`--can-log` the command is written as the frame the ECU would send (ID `0x300 | channel << 4 | node`). Silence is a
+feature: stop returning true, and the app's deadman must stop the motor (example 08 does exactly this). The simulator
+stores the duty of a PWM pin and checks the same rules as the board (pins, shared timer frequency, range). It does
+not make a wave: read the duty with `sim_pwm_duty()`.
 
 For a chip of your own, put the model in `sim_i2c()`, `sim_spi()` or `sim_uart()` and run your driver against it. For
 I2C and the UART your hook is asked first; a device model gets the call when it does not answer. A driver in
@@ -951,14 +1106,15 @@ reason is in the log.
 
 | Group | Calls |
 |---|---|
-| Your functions | `user_setup`, `user_loop`, `user_on_can` |
+| Your functions | `user_setup`, `user_loop`, `user_on_can`, `user_on_command` |
 | Time | `node_millis`, `node_sleep_ms` |
 | Log | `node_log` (like printf: `%d %u %x %c %s %f`, width, precision) |
 | LED | `node_led`, `node_led_auto` |
 | CAN send | `node_channel`, `node_send` (`node_send_values`), `struct node_field`, `enum node_type` |
-| CAN receive | `node_can_listen`, `node_get`, `node_get_f32`, `node_get_i32`, `node_get_i16`, `node_id` |
+| CAN receive | `node_can_listen`, `node_get`, `node_get_f32`, `node_get_i32`, `node_get_i16`, `node_id`, `struct node_command`, `node_command_age_ms` |
 | Pins | `node_pin_mode`, `node_pin_write`, `node_pin_read`, `node_pin_wait` |
 | Pulse counter | `node_counter_begin`, `node_counter_read`, `node_counter_hz` |
+| PWM (header J4) | `node_pwm_begin`, `node_pwm_write` |
 | I2C (header J5) | `node_i2c_begin`, `node_i2c_write`, `node_i2c_read`, `node_i2c_write_reg`, `node_i2c_read_regs`, `node_i2c_last_error`, `node_i2c_log_errors` |
 | SPI (header J4) | `node_spi_begin`, `node_spi_transfer` |
 | UART (header J4) | `node_uart_begin`, `node_uart_write`, `node_uart_read`, `node_uart_errors` |
@@ -1068,12 +1224,24 @@ reason is the line just before your own message.
 | `node_get: the field table is not valid (a bad type, or more than 8 bytes)` | The table has a bad type or needs more than 8 bytes. The result is 0. | Pass the same table the sender registered. |
 | `CAN receive queue full: 5 messages lost` | More than 15 messages (16 in the simulator) arrived between two loops. Said at most once a second. | Make `user_loop()` and `user_on_can()` faster, listen to fewer channels. |
 
+### Commands and PWM
+
+| Message | Why | What to do |
+|---|---|---|
+| `CAN command queue full: 3 commands lost` | More than 7 commands arrived between two loops. Said at most once a second. | Make `user_loop()` faster, or send commands less often. |
+| `PIN_SCK has no PWM: use PIN_MISO, PIN_MOSI, PIN_CS0, PIN_CS1 or PIN_CS2` | `node_pwm_begin(PIN_SCK, ...)`. | Use one of the five PWM pins. |
+| `node_pwm_begin: PIN_CS0 needs hz 1..100000` | The frequency is out of range. `PIN_CS2` says `30..100000`. | Use a frequency in the range. |
+| `PIN_CS1 shares a timer with PIN_MISO, which runs at 1000 Hz: use the same frequency` | The two pins are on one timer (TIM1 or TIM3) and have one frequency. | Ask for the frequency the log names, or use a pin of the other timer. |
+| `PIN_CS0 is already used by SPI` | The same line as for other pins: SPI, the counter, `node_pin_mode()` or the UART has the pin. The other way round, a pin that PWM has is `already used by PWM`. | Use another pin, or drop the other use. |
+| `PIN_CS0: node_pwm_begin() first` | `node_pwm_write()` on a pin that PWM did not start. Said once per pin. | Call `node_pwm_begin()` in `user_setup()` and check its result. |
+| `node_pwm_begin: PIN_CS2: the timer did not start` | The timer of `PIN_CS2` did not answer (board only). | Reset the node. Tell the firmware lead if it stays. |
+
 ### Pins and counters
 
 | Message | Why | What to do |
 |---|---|---|
 | `bad pin number 9` | The pin is not one of `PIN_SCK` to `PIN_CS2`. Said once. | Use the `PIN_` names. |
-| `PIN_CS0 is already used by the UART` | The pin has another use: `node_pin_mode()`, `the pulse counter`, `SPI` or `the UART`. | Use another pin, or drop the other use. The `gps` driver takes CS0 and CS1. |
+| `PIN_CS0 is already used by the UART` | The pin has another use: `node_pin_mode()`, `the pulse counter`, `SPI`, `PWM` or `the UART`. | Use another pin, or drop the other use. The `gps` driver takes CS0 and CS1. |
 | `PIN_CS2: unknown pin mode` | The mode is not one of the `NODE_INPUT...` values. | Use `NODE_INPUT`, `NODE_INPUT_PULLUP`, `NODE_INPUT_PULLDOWN` or `NODE_OUTPUT`. |
 | `PIN_CS2: write ignored, call node_pin_mode(pin, NODE_OUTPUT) first` | `node_pin_write()` on a pin that is not an output. Said once per pin. | Set the pin to `NODE_OUTPUT` in `user_setup()`. |
 | `PIN_CS2: read gives false, call node_pin_mode() first` | `node_pin_read()` on a pin that was never set up. Said once per pin. | Call `node_pin_mode()` first. |
@@ -1158,6 +1326,9 @@ These lines come from `./node sim` and not from the board.
 |---|---|---|
 | `SIM  app brake_node, node 0, drivers none, loop 10 ms, 3.0 s` | The first line: what the simulator runs. | Check app, node id, drivers and loop period. |
 | `SIM  message from node 1 channel 0 ignored: the app never called node_can_listen(1, 0)` | `sim_can_inject()` sent a message that the app did not ask for. On the board it would not arrive either. | Call `node_can_listen()` in `user_setup()`. |
+| `SIM  sim_command gave channel 16: command channels are 0..15, the command is dropped` | Your `sim_command()` set a channel above 15. | Use 0 to 15. |
+| `SIM  a command arrived, but the app does not define user_on_command(): it is ignored` | `sim_command()` delivered a command to an app without a handler. Said once. | Write `user_on_command()`. |
+| `PIN  PIN_CS2 = PWM 20000 Hz, duty 0` | `node_pwm_begin()` started a pin. The simulator does not print every duty: read it with `sim_pwm_duty()`. | Nothing. |
 | `SIM  no simulated chip on PIN_CS2: reads give 0xFF (define sim_spi() in sim_inputs.c)` | The app talks SPI and `sim_inputs.c` has no `sim_spi()`. | Write `sim_spi()` for the chip (example 07). |
 | `SIM  ERROR: the description of channel 0 that goes over the bus differs from the one registered: ...` | The simulator's own receiver, built like the vehicle ECU, could not rebuild the channel. The run stops with exit code 3. | Should not happen. Tell the firmware lead. |
 | `node_sleep_ms() while holding node_lock(): everybody who needs the lock waits. Call node_unlock() first` | You slept (or called `node_pin_wait()`) between `node_lock()` and `node_unlock()`. Said once. | Unlock before you sleep. See [Background tasks and node_lock](#background-tasks-and-node_lock). |

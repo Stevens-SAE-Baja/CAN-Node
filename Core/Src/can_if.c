@@ -5,6 +5,9 @@
  * thread's queue (ota_port.c); plus up to NODE_CAN_LISTEN_MAX exact IDs the app asked for (node_can_listen), as four
  * more dual filters into RX FIFO1 (interrupt on line 0 too) and from there to the app (node_board.c). Everything
  * else is rejected.
+ * One more standard filter (a mask filter) for the node commands of the vehicle, IDs 0x300..0x3FF whose low nibble is
+ * this node (see "Node commands" in can_proto.h), goes to RX FIFO1 as well, after the listen filters. The app gets
+ * them from node_board.c; the heartbeat has CAN_CAP_CMD when the app handles them.
  * PA11 = FDCAN1_RX, PA12 = FDCAN1_TX (AF9) to a TCAN332 transceiver (no standby pin).
  *
  * Everything the node sends (heartbeat, app channel data and descriptions, see common/Inc/can_proto.h and
@@ -33,6 +36,7 @@
 #define CAN_THREAD_PRIORITY     9U
 #define CAN_RX_IRQ_PRIORITY     6U
 #define LISTEN_FILTERS          (NODE_CAN_LISTEN_MAX / 2U)      /* dual filters, after the OTA one at index 0 */
+#define CMD_FILTER_INDEX        (1U + LISTEN_FILTERS)           /* the node command mask filter, after the listen ones */
 
 #define MS_TO_TICKS(ms)  ((ULONG)(((ms) * TX_TIMER_TICKS_PER_SECOND) / 1000UL))
 
@@ -141,7 +145,7 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *h, uint32_t RxFifo0ITs)
     }
 }
 
-/* RX FIFO1 interrupt: the app's node_can_listen() messages, handed to the app thread (node_board.c). */
+/* RX FIFO1 interrupt: the node_can_listen() messages and the node commands, handed to the app thread (node_board.c). */
 void HAL_FDCAN_RxFifo1Callback(FDCAN_HandleTypeDef *h, uint32_t RxFifo1ITs)
 {
     FDCAN_RxHeaderTypeDef hdr;
@@ -210,7 +214,8 @@ static void hb_put(void)
     uint8_t d[8] = {0};
 
     can_proto_put_u32le(&d[0], uptime_ms());
-    d[4] = (node_channels_registered() != 0U) ? CAN_CAP_USER : 0U;
+    d[4] = (uint8_t)(((node_channels_registered() != 0U) ? CAN_CAP_USER : 0U) |
+                     (node_port_has_command_handler() ? CAN_CAP_CMD : 0U));
     d[5] = CAN_DATA_PROTO_VER;
     d[6] = data_hb_seq++;
     node_sched_put_heartbeat(d);
@@ -270,7 +275,7 @@ static uint32_t can_init(void)
     hfdcan.Init.DataSyncJumpWidth = 4;
     hfdcan.Init.DataTimeSeg1 = 15;
     hfdcan.Init.DataTimeSeg2 = 4;
-    hfdcan.Init.StdFiltersNbr = 1U + LISTEN_FILTERS;    /* OTA command + data, then the app's listen IDs */
+    hfdcan.Init.StdFiltersNbr = 2U + LISTEN_FILTERS;    /* OTA command + data, the app's listen IDs, node commands */
     hfdcan.Init.ExtFiltersNbr = 0;
     hfdcan.Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
     if (HAL_FDCAN_Init(&hfdcan) != HAL_OK) {
@@ -289,6 +294,21 @@ static uint32_t can_init(void)
         flt.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
         flt.FilterID1 = can_ota_cmd_id(CAN_NODE_ID);
         flt.FilterID2 = can_ota_data_id(CAN_NODE_ID);
+        if (HAL_FDCAN_ConfigFilter(&hfdcan, &flt) != HAL_OK) {
+            return CAN_INIT_ERR_FILTER;
+        }
+    }
+    {
+        /* Node commands for this node: 0x300 | channel << 4 | node. Mask 0x70F compares the top 3 bits (0x3xx) and the
+         * node nibble, and ignores the channel bits. The listen filters are before it; the IDs do not overlap. */
+        FDCAN_FilterTypeDef flt = {0};
+
+        flt.IdType = FDCAN_STANDARD_ID;
+        flt.FilterIndex = CMD_FILTER_INDEX;
+        flt.FilterType = FDCAN_FILTER_MASK;
+        flt.FilterConfig = FDCAN_FILTER_TO_RXFIFO1;
+        flt.FilterID1 = CAN_ID_CMD_BASE | CAN_NODE_ID;
+        flt.FilterID2 = 0x70FU;                     /* the mask */
         if (HAL_FDCAN_ConfigFilter(&hfdcan, &flt) != HAL_OK) {
             return CAN_INIT_ERR_FILTER;
         }

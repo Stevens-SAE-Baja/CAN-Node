@@ -36,13 +36,20 @@ bool node_led_owned(bool *on);          /* the app has taken the LED; *on = the 
 void node_delay_cycles(uint32_t n);     /* busy wait on the cycle counter (started by node_app_create) */
 uint32_t node_thread_slot(void);        /* 0 = the app thread (or any other), 1..NODE_TASKS_MAX = a task */
 
-/* ---- node_pins.c: header J4 pins, pulse counter, SPI ---- */
+/* ---- node_pins.c: header J4 pins, pulse counter, SPI (PWM is node_pwm.c) ---- */
 
 /* What a pin is used for. A pin has one use at a time; SPI, the counter and the UART take pins with node_pin_claim(). */
-enum node_pin_use { PIN_FREE, PIN_GPIO, PIN_COUNTER, PIN_SPI, PIN_UART };
+enum node_pin_use { PIN_FREE, PIN_GPIO, PIN_COUNTER, PIN_SPI, PIN_UART, PIN_PWM };
 void node_pins_create(void);            /* node_app_create(): the SPI mutex */
 /* true = the pin is now used for `use` (or was already). false = it is used otherwise; the log says by what. */
 bool node_pin_claim(enum node_pin pin, enum node_pin_use use);
+/* Give a pin claimed with node_pin_claim() back (node_pwm_begin() failed part way). Only if `use` holds it. */
+void node_pin_release(enum node_pin pin, enum node_pin_use use);
+
+/* ---- node_pwm.c: hardware PWM on the J4 pins (uses node_pin_claim) ---- */
+
+/* node_pwm.c needs the pin name for its log lines. */
+const char *node_pin_name(enum node_pin pin);
 
 /* ---- node_bus.c: I2C and UART ---- */
 

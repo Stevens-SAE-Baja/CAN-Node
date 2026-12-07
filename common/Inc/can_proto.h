@@ -1,9 +1,10 @@
 /*
  * CAN protocol shared by the CAN nodes (STM32H503) and the ECU (STM32H563).
- * Classic CAN 2.0 at 500 kbit/s, 11-bit IDs, node -> ECU data only. Every node (0..15) is symmetric: the node id
- * is the low nibble of each data ID. FDCAN kernel clock = 25 MHz HSE: 25 MHz / 1 = 25 MHz tq, 50 tq per bit
- * (1 sync + 39 + 10), sample point 80 %.
+ * Classic CAN 2.0 at 500 kbit/s, 11-bit IDs, node -> ECU data and ECU -> node commands. Every node (0..15) is
+ * symmetric: the node id is the low nibble of each data and command ID. FDCAN kernel clock = 25 MHz HSE: 25 MHz / 1 =
+ * 25 MHz tq, 50 tq per bit (1 sync + 39 + 10), sample point 80 %.
  * ID ranges: 0x200..0x20F node heartbeat ("Node heartbeat" section; 0x210..0x2FF reserved);
+ * 0x300..0x3FF node commands (ECU -> node, "Node commands" section);
  * 0x400..0x5FF app channel data and 0x700..0x70F app channel descriptions (can_channels.h, shared with this file);
  * 0x600..0x6FF firmware update protocol (ECU -> node commands and node replies; "Over-the-air firmware update").
  * Defines and small static inline helpers only (no HAL include).
@@ -78,6 +79,7 @@ static inline int32_t can_proto_get_i32le(const uint8_t *p)
 
 /* HB [4] capability bits; 0x01 and 0x02 were GPS and IMU in version 1: reserved, always 0 */
 #define CAN_CAP_USER              0x04U   /* the node has registered at least one channel */
+#define CAN_CAP_CMD               0x08U   /* the node app handles node commands (user_on_command) */
 
 static inline uint32_t can_data_id(uint32_t type, uint32_t node)
 {
@@ -98,6 +100,42 @@ static inline uint32_t can_data_node(uint32_t id)
 static inline int can_is_data_id(uint32_t id)
 {
     return (id & CAN_ID_DATA_MASK) == CAN_ID_DATA_BASE;
+}
+
+/* ---- Node commands (ECU -> node) ----
+ *
+ * Classic CAN, DLC 8 (CAN_DATA_DLC), ID = CAN_ID_CMD_BASE (0x300) | (channel << 4) | node, channel 0..15
+ * (CAN_CMD_CH_MAX), node 0..15. The vehicle ECU sends one on request (UDP service command `cmd`); the node app
+ * receives it in user_on_command(). The 8 data bytes belong to the app: pack them like a channel (can_channels.h:
+ * fields one after the other, little endian, unused bytes 0) so that both sides can share one field table.
+ * Commands are neither acknowledged nor repeated by the ECU. A sender that needs a command to hold (a motor speed)
+ * repeats it, and the node treats a command that stops arriving as "stop" (node_command_age_ms()).
+ * A node whose app handles commands sets CAN_CAP_CMD in its heartbeat. This is an addition to protocol version 2: a
+ * node without it never receives these IDs (its filters reject them), so CAN_DATA_PROTO_VER stays 2.
+ */
+#define CAN_ID_CMD_BASE           0x300U
+#define CAN_ID_CMD_MASK           0x700U  /* (id & mask) == CAN_ID_CMD_BASE selects 0x300..0x3FF */
+#define CAN_CMD_CH_MAX            15U
+
+static inline uint32_t can_cmd_id(uint32_t channel, uint32_t node)
+{
+    return CAN_ID_CMD_BASE | ((channel & 0xFU) << 4) | (node & 0xFU);
+}
+
+static inline uint32_t can_cmd_channel(uint32_t id)
+{
+    return (id >> 4) & 0xFU;
+}
+
+static inline uint32_t can_cmd_node(uint32_t id)
+{
+    return id & 0xFU;
+}
+
+/* 1 if id is in the range 0x300..0x3FF (node commands). */
+static inline int can_is_cmd_id(uint32_t id)
+{
+    return (id & CAN_ID_CMD_MASK) == CAN_ID_CMD_BASE;
 }
 
 /* ---- Over-the-air firmware update (ECU -> node image transfer over CAN) ----

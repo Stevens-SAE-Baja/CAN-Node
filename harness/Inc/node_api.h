@@ -7,8 +7,9 @@
  *     void user_setup(void);                             once at power-up
  *     void user_loop(void);                              again and again, every APP_LOOP_MS (app.cmake, default 10 ms)
  *     void user_on_can(const struct node_can_msg *msg);  optional: a message you asked for arrived
+ *     void user_on_command(const struct node_command *cmd);  optional: the vehicle sent this node a command
  *
- * All three run in one thread, one at a time, so your own variables need no locking. The base firmware (CAN,
+ * All of them run in one thread, one at a time, so your own variables need no locking. The base firmware (CAN,
  * heartbeat, firmware update, watchdog) runs at a higher priority: slow or stuck app code cannot stop it.
  * The firmware knows no sensors. It gives you buses and pins; sensor drivers are ordinary code that uses the calls
  * below. Ready-made ones are in drivers (list them in app.cmake: APP_DRIVERS), or write your own in your app.
@@ -28,12 +29,14 @@
 
 /**
  * @defgroup app Functions you write
- * The base firmware calls these three functions. Only user_setup() and user_loop() are needed.
+ * The base firmware calls these functions. Only user_setup() and user_loop() are needed.
  *
  * - user_setup() runs once, right after power-up. Register channels and start buses and drivers here.
  * - user_loop() runs every APP_LOOP_MS (set in app.cmake: 1..1000 ms, default 10 ms). Read sensors and send here.
  * - user_on_can() runs for each received message, just before user_loop(). It is only called for channels you asked
  *   for with node_can_listen().
+ * - user_on_command() runs for each command the vehicle sends to this node (see node_command_age_ms()), also just
+ *   before user_loop().
  *
  * Do not loop forever and do not wait for long in any of them. A function that runs for more than 2 s without calling
  * node_sleep_ms() or node_pin_wait() counts as stuck: the LED shows three short blinks and the log says
@@ -61,6 +64,17 @@
 struct node_can_msg {
     uint8_t from_node;          /**< Id of the node that sent it, 0..15. */
     uint8_t channel;            /**< Its channel, 0..31. */
+    uint8_t data[8];            /**< The 8 data bytes. Read them with node_get(), node_get_f32() and friends. */
+};
+
+/**
+ * One command from the vehicle, given to user_on_command().
+ *
+ * The data is valid only during the call. Copy it if you need it later. Decode it with node_get() and a field table,
+ * the same way as a received channel message.
+ */
+struct node_command {
+    uint8_t channel;            /**< The command channel, 0..15 (NODE_COMMAND_CH_MAX). */
     uint8_t data[8];            /**< The 8 data bytes. Read them with node_get(), node_get_f32() and friends. */
 };
 
@@ -143,6 +157,50 @@ void user_loop(void);
  * @see node_can_listen, node_get, node_get_f32
  */
 void user_on_can(const struct node_can_msg *msg);
+
+/**
+ * Optional: called for each command the vehicle sends to this node.
+ *
+ * Do not call it yourself. You only write it. When you write it, the node tells the vehicle (heartbeat capability
+ * bit) that it takes commands. If you do not write it, commands are ignored.
+ *
+ * A command is 8 data bytes on one of 16 command channels (0..15). The sender packs the bytes like a channel: the
+ * fields one after the other, little endian, unused bytes 0. So decode them with node_get() and a field table, and
+ * put that table in a header that the sender can include too. The vehicle ECU sends raw bytes (its `cmd` service takes
+ * 16 hex digits), so with a hand-made command you must pack the bytes yourself.
+ *
+ * Commands are not acknowledged and not repeated. A command that must hold (a motor speed) is sent again and again
+ * by the sender, and your app treats a command that stops coming as "stop": check node_command_age_ms() in
+ * user_loop() (the deadman pattern, see the example).
+ *
+ * The calls happen in the app thread, right before user_loop(), once per loop period, one call per waiting command,
+ * oldest first (after the user_on_can() calls). Up to 7 commands can wait; when more arrive before the next
+ * delivery the newest ones are lost and the log says "CAN command queue full: N commands lost" (at most once per
+ * second). Like user_on_can(), it can use your variables without locking and may call any function of this API. Keep
+ * it short.
+ *
+ * @param cmd  The command: its channel and the 8 data bytes. Valid only during this call.
+ * @code
+ * static float speed;
+ * static const struct node_field motor_cmd[] = { { "speed", "", NODE_F32, 1.0f } };
+ *
+ * void user_on_command(const struct node_command *cmd)
+ * {
+ *     if (cmd->channel == 0) {
+ *         speed = (float)node_get(motor_cmd, 1, cmd->data, 0);
+ *     }
+ * }
+ *
+ * void user_loop(void)
+ * {
+ *     if (node_command_age_ms(0) > 500) {      // the vehicle went quiet: stop
+ *         speed = 0.0f;
+ *     }
+ * }
+ * @endcode
+ * @see node_command_age_ms, node_get, user_on_can
+ */
+void user_on_command(const struct node_command *cmd);
 
 /** @} */
 
@@ -440,6 +498,9 @@ bool node_send_values(uint32_t channel, const double *values, size_t count);
  * user_on_can() is called for each message of those channels. Decode the values with node_get(), using the same
  * field table as the sender: put the table in a header that both apps include, then both sides always agree.
  *
+ * The vehicle can also send this node commands (8 bytes on one of 16 command channels): user_on_command() gets
+ * them, and node_command_age_ms() tells how long ago the last one came. No node_can_listen() is needed for those.
+ *
  * @code
  * static const struct node_field wheel[] = { { "speed", "km/h", NODE_I16, 0.01f } };
  *
@@ -477,6 +538,32 @@ bool node_send_values(uint32_t channel, const double *values, size_t count);
  * @see user_on_can, node_get
  */
 bool node_can_listen(uint32_t from_node, uint32_t channel);
+
+/** Highest command channel. Command channels are numbered 0 .. NODE_COMMAND_CH_MAX (0..15). */
+#define NODE_COMMAND_CH_MAX    15U
+
+/**
+ * Milliseconds since the last command arrived on a command channel.
+ *
+ * Use it as a deadman switch: a command is sent once and not repeated by the base firmware, so a motor or any other
+ * output that must not run away should stop when the commands stop. Compare the age with a timeout in user_loop().
+ * The time is counted from the moment the command arrived at the node (it can be up to one loop period older than
+ * the call of user_on_command() that delivers it). It does not block.
+ *
+ * @param channel  The command channel, 0..NODE_COMMAND_CH_MAX (15).
+ * @return Milliseconds since the last command on this channel. UINT32_MAX if no command has arrived on it yet since
+ *         power-up, or if `channel` is more than 15. UINT32_MAX is larger than any timeout, so "age > timeout" also
+ *         means "stop" before the first command.
+ * @code
+ * void user_loop(void)
+ * {
+ *     bool alive = node_command_age_ms(0) <= 500;
+ *     node_log(alive ? "commands are coming" : "no command for 500 ms");
+ * }
+ * @endcode
+ * @see user_on_command
+ */
+uint32_t node_command_age_ms(uint32_t channel);
 
 /**
  * Get value number `index` of a message in physical units (raw * scale).
@@ -581,8 +668,8 @@ uint32_t node_id(void);
  * Six pins on header J4 (3.3 V logic, never connect 5 V or 12 V to them), PB3 to PB8. They are digital only. There is
  * no analog input on the headers: to measure a voltage use an I2C ADC (see apps/examples/04_i2c_adc).
  *
- * Every pin is free until something claims it: node_pin_mode(), a counter, SPI (SCK, MISO, MOSI + chip select) or the
- * UART (CS0, CS1). Claiming a pin that is in use for something else fails (false) and says so in the log. A pin that
+ * Every pin is free until something claims it: node_pin_mode(), a counter, PWM, SPI (SCK, MISO, MOSI + chip select) or
+ * the UART (CS0, CS1). Claiming a pin that is in use for something else fails (false) and says so in the log. A pin that
  * is claimed can only be used for that one thing. Complaints about wrong use of a pin are logged once per pin, so a
  * mistake in a fast loop does not fill the log.
  *
@@ -765,6 +852,92 @@ uint32_t node_counter_read(enum node_pin pin);
  * @see node_counter_begin, node_counter_read
  */
 float    node_counter_hz(enum node_pin pin);
+
+/** @} */
+
+/**
+ * @defgroup pwm PWM (motors, LEDs, servos)
+ * Hardware PWM on five of the six J4 pins: a square wave with a fixed frequency and a duty cycle you set (the
+ * fraction of each period that the pin is high). Start a pin once with node_pwm_begin(), then change the duty with
+ * node_pwm_write() as often as you like (every loop is fine: a write is a few register writes). The timer makes the
+ * wave, so the app does not have to do anything between writes.
+ *
+ * | Pin | Pad | Timer channel |
+ * |---|---|---|
+ * | PIN_MISO | PB4 | TIM1 CH2 |
+ * | PIN_CS1  | PB7 | TIM1 CH1 |
+ * | PIN_MOSI | PB5 | TIM3 CH2 |
+ * | PIN_CS0  | PB6 | TIM3 CH3 |
+ * | PIN_CS2  | PB8 | LPTIM2 CH1 |
+ * | PIN_SCK  | PB3 | none: no PWM |
+ *
+ * Pins on the same timer share one frequency: PIN_MISO and PIN_CS1 (TIM1), PIN_MOSI and PIN_CS0 (TIM3). Starting the
+ * second pin of a timer with another frequency fails; the same frequency is fine. PIN_CS2 has its own timer.
+ * The frequency can be 1 Hz to 100 kHz (30 Hz to 100 kHz on PIN_CS2). The pin is then used by PWM alone: the pin
+ * calls, the counter, SPI and the UART refuse it, and PWM refuses a pin they use (the log names who has it).
+ *
+ * A motor driver such as the DRV8871 takes two PWM inputs (IN1, IN2): see GUIDE.md, "PWM: motors, LEDs, servos".
+ * The pins are 3.3 V logic and give a few mA: drive a motor or an LED through a driver or a transistor, never directly.
+ *
+ * @code
+ * void user_setup(void)
+ * {
+ *     node_pwm_begin(PIN_CS0, 1000);        // 1 kHz on PB6
+ * }
+ * void user_loop(void)
+ * {
+ *     node_pwm_write(PIN_CS0, 0.25f);       // high for a quarter of each period
+ * }
+ * @endcode
+ * @{
+ */
+
+/**
+ * Start PWM on a pin.
+ *
+ * The pin is set up as a timer output at frequency `hz`, and it starts at duty 0 (low). Call it once, in
+ * user_setup(). Calling it again for the same pin and the same frequency does nothing and returns true (the duty
+ * stays). It does not block.
+ *
+ * The frequency is made from the timer clock (250 MHz) with a prescaler and a counter that is chosen to give as
+ * many duty steps as possible: the duty has `ARR + 1` steps, at most 65535. That is 12500 steps at 20 kHz, and
+ * nearly 65535 below about 3.8 kHz (PIN_CS2 uses a 16 bit counter too). Duty 0 and duty 1 are exact (always low, always high). The real frequency can differ from `hz` by
+ * less than one part in the number of steps.
+ *
+ * @param pin  The pin: PIN_MISO, PIN_MOSI, PIN_CS0, PIN_CS1 or PIN_CS2. PIN_SCK has no PWM.
+ * @param hz   Frequency in Hz, 1..100000 (PIN_CS2: 30..100000).
+ * @return true if the pin now outputs PWM; false if the pin is not valid or is PIN_SCK, `hz` is out of range, the
+ *         pin is used by something else (the log names it), or the other pin on the same timer already runs at a
+ *         different frequency (the log names that pin and its frequency: use the same `hz`). On false the pin is
+ *         left as it was.
+ * @code
+ * if (!node_pwm_begin(PIN_CS2, 20000)) {
+ *     node_log("PWM did not start: see the log above");
+ * }
+ * @endcode
+ * @see node_pwm_write
+ */
+bool node_pwm_begin(enum node_pin pin, uint32_t hz);
+
+/**
+ * Set the duty of a PWM pin.
+ *
+ * The new duty is loaded at the end of the current PWM period, so the output never has a cut-short pulse. At low
+ * frequencies that can take a while (at 1 Hz up to a second). A value below 0 counts as 0 and above 1 as 1 (so does
+ * NaN: 0). Call it from one thread only per pin. It does not block for longer than a few microseconds.
+ *
+ * @param pin   A pin started with node_pwm_begin().
+ * @param duty  0.0 (always low) .. 1.0 (always high). 0.5 is high for half of each period.
+ * @return true if the duty was set; false if the pin was not started with node_pwm_begin() (the log says so once per
+ *         pin).
+ * @code
+ * node_pwm_begin(PIN_CS0, 1000);
+ * node_pwm_write(PIN_CS0, 0.5f);         // half power
+ * node_pwm_write(PIN_CS0, 1.0f);         // full on
+ * @endcode
+ * @see node_pwm_begin
+ */
+bool node_pwm_write(enum node_pin pin, float duty);
 
 /** @} */
 

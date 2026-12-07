@@ -284,6 +284,60 @@ enum node_pin_mode sim_pin_mode(enum node_pin pin);
  */
 bool sim_pin_output(enum node_pin pin, bool *level);
 
+/**
+ * Hook: a command from the vehicle, for this node.
+ *
+ * It is asked once per simulated loop (every APP_LOOP_MS), just before user_loop(). Return true and fill `cmd` to
+ * deliver one command at that time: the app gets it in user_on_command() and node_command_age_ms() starts counting
+ * from now. `cmd` is zeroed before the call. At most one command per loop. A channel above 15 is dropped and the
+ * simulator says so. With --can-log the command is written as the frame the ECU would send (ID 0x300 | channel << 4 |
+ * the node id). Default: none.
+ *
+ * If the app has no user_on_command(), the simulator says once that commands are ignored. Pack the data like a
+ * channel (fields one after the other, little endian): for an F32 field, a memcpy of the float is enough.
+ *
+ * @param ms   Simulated time since start, in ms.
+ * @param[out] cmd  The command to deliver: set `channel` and `data`.
+ * @return true to deliver `cmd` now, false for no command in this loop.
+ * @code
+ * #include "sim.h"
+ * #include <string.h>
+ *
+ * bool sim_command(uint32_t ms, struct node_command *cmd)
+ * {
+ *     static const float speed = 0.5f;
+ *     if (ms < 1000 || ms % 100 != 0) {
+ *         return false;                      // from 1 s on, one command every 100 ms
+ *     }
+ *     cmd->channel = 0;
+ *     memcpy(cmd->data, &speed, sizeof(speed));  // one F32 field, little endian
+ *     return true;
+ * }
+ * @endcode
+ * @see user_on_command, node_command_age_ms
+ */
+bool sim_command(uint32_t ms, struct node_command *cmd);
+
+/**
+ * The duty the app has set on a PWM pin.
+ *
+ * Use it in sim_every_ms() or another hook to model what the PWM drives, for example a motor.
+ *
+ * @param pin  The pin.
+ * @return The duty 0.0 .. 1.0 last given to node_pwm_write(); 0 until then, and 0 for a pin that is not PWM.
+ * @code
+ * #include "sim.h"
+ *
+ * void sim_every_ms(uint32_t ms)
+ * {
+ *     static float rpm;
+ *     rpm += (3000.0f * sim_pwm_duty(PIN_CS0) - rpm) * 0.001f;     // a motor that follows the duty slowly
+ * }
+ * @endcode
+ * @see node_pwm_write
+ */
+float sim_pwm_duty(enum node_pin pin);
+
 /** @} */
 
 /**

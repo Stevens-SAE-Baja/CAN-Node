@@ -32,6 +32,7 @@
 #define TASK_NAME_LEN           12U             /* what node_fault.c keeps of a thread name */
 #define APP_STUCK_MS            2000U
 #define RX_RING_LEN             16U
+#define CMD_RING_LEN            8U              /* node commands from the vehicle: 7 can wait */
 #define LOG_MAGIC               0x4C4F4731U
 #define LOG_SIZE                2048U           /* power of two */
 #define LOG_LINE_MAX            119U            /* node_log cuts at this length */
@@ -129,6 +130,27 @@ __attribute__((weak)) void user_on_can(const struct node_can_msg *msg)
     (void)msg;
 }
 
+/* The app's handler for node commands. Declared weak and never defined here, so it is NULL when the app has none: that
+ * is what sets CAN_CAP_CMD in the heartbeat (a weak default function would always resolve and say "yes"). */
+extern void user_on_command(const struct node_command *cmd) __attribute__((weak));
+
+bool node_port_has_command_handler(void)
+{
+    return user_on_command != NULL;
+}
+
+/* Node commands: a second small ring (the public struct node_can_msg stays as it is), same single producer (the FIFO1
+ * interrupt) and single consumer (the app thread) rules as rx_ring. The arrival tick of the latest command of each
+ * channel is kept apart, for node_command_age_ms(). */
+static struct node_command cmd_ring[CMD_RING_LEN];
+static volatile uint32_t cmd_head;
+static volatile uint32_t cmd_tail;
+static volatile uint32_t cmd_drops;
+static uint32_t cmd_drops_reported;
+static uint32_t cmd_drops_ms;
+static volatile uint32_t cmd_last_ms[NODE_COMMAND_CH_MAX + 1U];
+static volatile uint32_t cmd_seen;              /* bit c set = a command has arrived on channel c */
+
 static void user_enter(void)
 {
     user_since = (uint32_t)tx_time_get();
@@ -158,13 +180,44 @@ void node_sleep_ms(uint32_t ms)
     }
 }
 
-/* ISR: a message the app listens for. Only the exact 8 byte frames of the app channels are of interest. */
+/* ISR: a node command for this node (the hardware filter has let it through, but check the node again). */
+static void command_rx_isr(uint32_t id, const uint8_t *d)
+{
+    uint32_t ch = can_cmd_channel(id);
+    uint32_t head = cmd_head;
+    uint32_t next = (head + 1U) % CMD_RING_LEN;
+
+    cmd_last_ms[ch] = (uint32_t)tx_time_get();  /* the age counts from arrival, also when the ring is full */
+    __DMB();                                    /* the time before the "seen" bit: node_command_age_ms() reads in turn */
+    cmd_seen |= 1UL << ch;
+    if (next == cmd_tail) {
+        cmd_drops++;
+        return;
+    }
+    cmd_ring[head].channel = (uint8_t)ch;
+    for (uint32_t i = 0; i < 8U; i++) {
+        cmd_ring[head].data[i] = d[i];
+    }
+    __DMB();                                    /* the data must be written before the app sees the new head */
+    cmd_head = next;
+}
+
+/* ISR: a message the app listens for (app channel data), or a command for this node. Everything else is dropped. */
 void node_board_can_rx_isr(uint32_t id, uint32_t dlc, const uint8_t *d)
 {
     uint32_t head = rx_head;
     uint32_t next = (head + 1U) % RX_RING_LEN;
 
-    if (dlc != 8U || !can_ch_is_data(id)) {
+    if (dlc != 8U) {
+        return;
+    }
+    if (can_is_cmd_id(id)) {
+        if (can_cmd_node(id) == CAN_NODE_ID) {
+            command_rx_isr(id, d);
+        }
+        return;
+    }
+    if (!can_ch_is_data(id)) {
         return;
     }
     if (next == rx_tail) {
@@ -180,6 +233,19 @@ void node_board_can_rx_isr(uint32_t id, uint32_t dlc, const uint8_t *d)
     rx_head = next;
 }
 
+uint32_t node_command_age_ms(uint32_t channel)
+{
+    uint32_t last, age;
+
+    if (channel > NODE_COMMAND_CH_MAX || (cmd_seen & (1UL << channel)) == 0U) {
+        return UINT32_MAX;
+    }
+    __DMB();                                    /* the "seen" bit first, then the time it stands for */
+    last = cmd_last_ms[channel];
+    age = node_millis() - last;                 /* the clock is read after the time, so it is never behind */
+    return ((int32_t)age < 0) ? 0U : age;
+}
+
 static void rx_deliver(void)
 {
     while (rx_tail != rx_head) {
@@ -189,6 +255,21 @@ static void rx_deliver(void)
         __DMB();                                /* ... and finish reading it before the slot is given back */
         rx_tail = (rx_tail + 1U) % RX_RING_LEN;
         user_on_can(&m);
+    }
+    while (cmd_tail != cmd_head) {
+        __DMB();
+        struct node_command c = cmd_ring[cmd_tail];
+
+        __DMB();
+        cmd_tail = (cmd_tail + 1U) % CMD_RING_LEN;
+        if (user_on_command != NULL) {
+            user_on_command(&c);
+        }
+    }
+    if (cmd_drops != cmd_drops_reported && (uint32_t)(node_millis() - cmd_drops_ms) >= 1000U) {
+        node_log("CAN command queue full: %u commands lost", (unsigned)(cmd_drops - cmd_drops_reported));
+        cmd_drops_reported = cmd_drops;
+        cmd_drops_ms = node_millis();
     }
     if (rx_drops != rx_drops_reported && (uint32_t)(node_millis() - rx_drops_ms) >= 1000U) {
         node_log("CAN receive queue full: %u messages lost", (unsigned)(rx_drops - rx_drops_reported));

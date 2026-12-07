@@ -93,6 +93,7 @@ stm32h5_threadx_firmware(can_node
         common/Src/can_channels.c
         harness/Src/node_board.c
         harness/Src/node_pins.c
+        harness/Src/node_pwm.c
         harness/Src/node_bus.c
         harness/Src/node_fault.c
         ${DRIVER_SOURCES}
@@ -107,5 +108,5 @@ set_source_files_properties(${APP_SOURCES} ${DRIVER_SOURCES} PROPERTIES COMPILE_
     "-Os;-Werror=implicit-function-declaration;-Werror=return-type;-Werror=incompatible-pointer-types;-Werror=int-conversion;-Wno-double-promotion")
 # The harness and the shared channel code are built for size in every build type: the image must leave room for the app.
 set_source_files_properties(
-    harness/Src/node_common.c harness/Src/node_sched.c harness/Src/node_board.c harness/Src/node_pins.c
+    harness/Src/node_common.c harness/Src/node_sched.c harness/Src/node_board.c harness/Src/node_pins.c harness/Src/node_pwm.c
     harness/Src/node_bus.c harness/Src/node_fault.c common/Src/can_channels.c PROPERTIES COMPILE_OPTIONS "-Os")
