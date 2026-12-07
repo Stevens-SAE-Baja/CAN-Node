@@ -33,7 +33,7 @@ void user_setup(void)
 void user_on_can(const struct node_can_msg *msg)
 {
     if (msg->from_node == WHEEL_NODE && msg->channel == WHEEL_CHANNEL) {
-        speed_kmh = (float)node_get(wheel_fields, WHEEL_FIELD_COUNT, msg->data, WHEEL_SPEED);   /* km/h */
+        speed_kmh = node_get(wheel_fields, WHEEL_FIELD_COUNT, msg->data, WHEEL_SPEED);   /* km/h */
         last_message_ms = node_millis();
         got_message = true;
         lost_logged = false;

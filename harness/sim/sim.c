@@ -345,7 +345,10 @@ static void print_channel(const struct node_frame *f)
     }
     n = (size_t)snprintf(line, sizeof(line), "ch%u %s", (unsigned)f->index, d.name);
     for (uint32_t i = 0; i < d.fields && n < sizeof(line); i++) {
-        double v = can_ch_unpack(&d, f->data, i);
+        /* The PC may use double: integers are shown exactly (raw * scale), floats as they are. */
+        double sc = (d.field[i].scale == 0.0f) ? 1.0 : (double)d.field[i].scale;
+        double v = (d.field[i].type == CAN_CH_F32) ? (double)can_ch_unpack(&d, f->data, i)
+                                                    : (double)can_ch_unpack_raw(&d, f->data, i) * sc;
 
         n += (size_t)snprintf(line + n, sizeof(line) - n, "  %s %.*f%s%s", d.field[i].name, decimals_of(&d.field[i]), v,
                               (d.field[i].unit[0] != '\0') ? " " : "", d.field[i].unit);

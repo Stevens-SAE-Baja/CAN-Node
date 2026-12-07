@@ -171,7 +171,7 @@ static void test_text(void)
     CHECK_STR("x%-", "x%-", 1);
 }
 
-static void test_doubles(void)
+static void test_floats(void)
 {
     static const double vals[] = {
         0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 0.25, 0.125, 1.5, 2.5, 3.5, 0.15, 0.25, 0.35, 2.675, 1.005, 9.999, 99.995,
@@ -181,7 +181,7 @@ static void test_doubles(void)
     };
 
     for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
-        double v = vals[i];
+        double v = (double)(float)vals[i];             /* %f takes a float: the same value for printf */
         CHECK("%f", v);
         CHECK("%.0f", v);
         CHECK("%.1f", v);
@@ -204,22 +204,25 @@ static void test_doubles(void)
     CHECK_STR("-inf", "%f", -INFINITY);
     CHECK_STR("   nan|", "%6.2f|", NAN);
     CHECK_STR("ovf", "%f", 1e19);
-    CHECK_STR("ovf", "%.2f", -1e300);
+    CHECK_STR("ovf", "%.2f", -1e30);
     CHECK_STR("10.00", "%.2f", 9.999);
     CHECK_STR("-0.00", "%.2f", -0.001);
     CHECK_STR("1.000000", "%f", 1.0);
 
     /* A float argument is promoted to double by the caller: same thing. */
     float f = 12.5f;
-    CHECK("%.3f", f);
-    CHECK("%.1f", 0.1f);
+    CHECK("%.3f", (double)f);
+    CHECK("%.1f", (double)0.1f);
+    /* Float precision: 7 digits are real, a float is not a double. */
+    CHECK_STR("0.100000", "%f", 0.1);                    /* the double 0.1 becomes the float 0.1f */
+    CHECK_STR("16777216.00", "%.2f", 16777216.0);
 
     /* Random values over many magnitudes; precision 0..9. Compared digit for digit with the C library. */
     srand(12345);
     for (int i = 0; i < 200000; i++) {
         double mant = (double)rand() / RAND_MAX;
         int e = rand() % 25 - 8;                        /* 1e-8 .. 1e16 */
-        double v = mant * pow(10.0, e);
+        double v = (double)(float)(mant * pow(10.0, e));
         if (rand() & 1) {
             v = -v;
         }
@@ -238,11 +241,11 @@ static void test_doubles(void)
     }
     /* Values that are exact multiples of small fractions: ties and near ties. */
     for (int i = 0; i < 20000; i++) {
-        double v = (double)(rand() % 100000) / 1024.0;
+        double v = (double)(float)((double)(rand() % 100000) / 1024.0);
         CHECK("%.2f", v);
         CHECK("%.3f", v);
         CHECK("%.0f", v);
-        v = (double)(rand() % 100000) / 1000.0;
+        v = (double)(float)((double)(rand() % 100000) / 1000.0);
         CHECK("%.1f", v);
         CHECK("%.2f", v);
     }
@@ -322,8 +325,8 @@ static void test_register_and_send(void)
     assert(node_send(0, 12.5f, -1.0f));
     static const uint8_t f_expect[8] = { 0x00, 0x00, 0x48, 0x41, 0x00, 0x00, 0x80, 0xBF };
     assert(last_channel == 0 && memcmp(last_data, f_expect, 8) == 0);
-    assert(node_get(wheel_fields, COUNT(wheel_fields), last_data, 0) == 12.5);
-    assert(node_get(wheel_fields, COUNT(wheel_fields), last_data, 1) == -1.0);
+    assert(node_get(wheel_fields, COUNT(wheel_fields), last_data, 0) == 12.5f);
+    assert(node_get(wheel_fields, COUNT(wheel_fields), last_data, 1) == -1.0f);
     assert(node_get_f32(last_data, 1) == -1.0f);                    /* the raw getters still work */
     assert(node_send(0, 1, 2));                                     /* integers are fine as values */
     assert(node_get_f32(last_data, 0) == 1.0f);
@@ -336,20 +339,47 @@ static void test_register_and_send(void)
     /* mixed types and scales: i16 * 0.25, u8, i32 * 0.001; rounded to nearest, limited to the range */
     assert(node_channel(31, "mixed", mixed_fields, COUNT(mixed_fields)));
     assert(node_channels_registered() == 0x80000001U && last_added == 31 && added_count == 2);
-    assert(node_send(31, -20.5, 200, 1234.5678));
+    assert(node_send(31, -20.5f, 200, 1234.5678f));
     static const uint8_t m_expect[8] = { 0xAE, 0xFF, 200, 0x88, 0xD6, 0x12, 0x00, 0x00 };   /* -82, 200, 1234568 */
     assert(last_channel == 31 && memcmp(last_data, m_expect, 7) == 0 && last_data[7] == 0);
-    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 0) == -20.5);
-    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 1) == 200.0);
-    assert(fabs(node_get(mixed_fields, COUNT(mixed_fields), last_data, 2) - 1234.568) < 1e-3);
-    assert(node_send(31, 1e9, 300, -1e12));                         /* limited to the range of each type */
-    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 0) == 8191.75);
-    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 1) == 255.0);
-    assert(fabs(node_get(mixed_fields, COUNT(mixed_fields), last_data, 2) + 2147483.648) < 0.5);
-    assert(node_send(31, NAN, -5, 0.0));                            /* NaN gives 0 in an integer, u8 stops at 0 */
-    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 0) == 0.0);
-    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 1) == 0.0);
+    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 0) == -20.5f);
+    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 1) == 200.0f);
+    assert(fabsf(node_get(mixed_fields, COUNT(mixed_fields), last_data, 2) - 1234.568f) < 1e-3f);
+    assert(node_send(31, 1e9f, 300, -1e12f));                         /* limited to the range of each type */
+    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 0) == 8191.75f);
+    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 1) == 255.0f);
+    assert(fabsf(node_get(mixed_fields, COUNT(mixed_fields), last_data, 2) + 2147483.648f) < 0.5f);
+    assert(node_send(31, NAN, -5, 0.0f));                            /* NaN gives 0 in an integer, u8 stops at 0 */
+    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 0) == 0.0f);
+    assert(node_get(mixed_fields, COUNT(mixed_fields), last_data, 1) == 0.0f);
     checked += 30;
+
+    /* node_send_raw: exact integers, no scale; the limits are the type's; node_get_raw reads them back */
+    assert(node_send_raw(31, -82, 200, 2147483647LL));
+    assert(node_get_raw(mixed_fields, COUNT(mixed_fields), last_data, 0) == -82);
+    assert(node_get_raw(mixed_fields, COUNT(mixed_fields), last_data, 1) == 200);
+    assert(node_get_raw(mixed_fields, COUNT(mixed_fields), last_data, 2) == 2147483647LL);
+    assert(node_send_raw(31, -40000, 300, -2147483648LL - 5));
+    assert(node_get_raw(mixed_fields, COUNT(mixed_fields), last_data, 0) == -32768);
+    assert(node_get_raw(mixed_fields, COUNT(mixed_fields), last_data, 1) == 255);
+    assert(node_get_raw(mixed_fields, COUNT(mixed_fields), last_data, 2) == -2147483648LL);
+    assert(node_send_raw(31, 1, 2, 16777217));                      /* 2^24 + 1: not a float */
+    assert(node_get_raw(mixed_fields, COUNT(mixed_fields), last_data, 2) == 16777217);
+    {
+        static const struct node_field big[] = { { "ms", "ms", NODE_U32, 0 }, { "lat", "deg", NODE_I32, 1e-7f } };
+        const int64_t v[2] = { 4294967295LL, 473456789LL };
+
+        assert(node_channel(30, "big", big, 2));
+        assert(node_send_raw_values(30, v, 2));
+        assert(node_get_raw(big, 2, last_data, 0) == 4294967295LL && node_get_raw(big, 2, last_data, 1) == 473456789LL);
+        assert(node_send_raw(30, 86399999U, -1223456789));
+        assert(node_get_raw(big, 2, last_data, 0) == 86399999 && node_get_raw(big, 2, last_data, 1) == -1223456789LL);
+        assert(fabsf(node_get(big, 2, last_data, 1) + 122.3456789f) < 1e-4f);
+    }
+    assert(node_send_raw(0, 3, -7));                                /* raw on a float field: converted to float */
+    assert(node_get_f32(last_data, 0) == 3.0f && node_get_f32(last_data, 1) == -7.0f);
+    assert(node_get_raw(wheel_fields, 2, last_data, 1) == -7);
+    checked += 16;
 
     /* special floats survive in an f32 */
     assert(node_send(0, INFINITY, NAN));
@@ -422,6 +452,8 @@ static void test_refused(void)
     REFUSED(node_send(0, 1), "node_send(0): 1 values given but channel 0 (wheel) has 2 fields");
     REFUSED(node_send(0, 1, 2, 3), "3 values given but channel 0 (wheel) has 2 fields");
     REFUSED(node_send_values(0, NULL, 2), "2 fields");
+    REFUSED(node_send_raw_values(0, NULL, 2), "node_send_raw(0)");
+    REFUSED(node_send_raw(0, 1), "node_send_raw(0): 1 values given but channel 0 (wheel) has 2 fields");
     assert(sent_count == sent);
     checked += 3;
 }
@@ -445,13 +477,13 @@ static void test_get(void)
 {
     uint8_t d[8] = { 0xFF, 0xFF, 0x10, 0x27, 0x80, 0, 0, 0 };
 
-    assert(node_get(mixed_fields, COUNT(mixed_fields), d, 0) == -0.25);         /* i16 -1 * 0.25 */
-    assert(node_get(mixed_fields, COUNT(mixed_fields), d, 1) == 16.0);          /* u8 0x10 */
+    assert(node_get(mixed_fields, COUNT(mixed_fields), d, 0) == -0.25f);         /* i16 -1 * 0.25 */
+    assert(node_get(mixed_fields, COUNT(mixed_fields), d, 1) == 16.0f);          /* u8 0x10 */
     fake_ms += 5000;
-    assert(node_get(mixed_fields, COUNT(mixed_fields), d, 3) == 0.0 && LOG_HAS("index 3"));
-    assert(node_get(NULL, 2, d, 0) == 0.0);
-    assert(node_get(wheel_fields, 2, NULL, 0) == 0.0);
-    assert(node_get(wheel_fields, 0, d, 0) == 0.0);
+    assert(node_get(mixed_fields, COUNT(mixed_fields), d, 3) == 0.0f && LOG_HAS("index 3"));
+    assert(node_get(NULL, 2, d, 0) == 0.0f && node_get_raw(NULL, 2, d, 0) == 0);
+    assert(node_get(wheel_fields, 2, NULL, 0) == 0.0f);
+    assert(node_get(wheel_fields, 0, d, 0) == 0.0f);
     checked += 6;
 
     /* getters tolerate bad input */
@@ -468,7 +500,7 @@ int main(void)
 {
     test_integers();
     test_text();
-    test_doubles();
+    test_floats();
     test_truncation();
     test_register_and_send();
     test_refused();

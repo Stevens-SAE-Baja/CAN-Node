@@ -292,52 +292,123 @@ void can_ch_make_piece(uint32_t channel, uint32_t k, const uint8_t *enc, size_t 
 
 /* ---- values ---- */
 
-/* Round to nearest (halves away from zero) and limit to lo..hi; NaN gives 0. */
-static int64_t to_int(double q, int64_t lo, int64_t hi)
+/* Only single precision float is used here: the node's CPU has no double hardware, so every double operation would be
+ * software and cost flash. The raw path uses integers only. */
+
+static void type_range(uint32_t type, int64_t *lo, int64_t *hi)
 {
+    switch (type) {
+    case CAN_CH_I32:
+        *lo = INT32_MIN;
+        *hi = INT32_MAX;
+        break;
+    case CAN_CH_U32:
+        *lo = 0;
+        *hi = (int64_t)UINT32_MAX;
+        break;
+    case CAN_CH_I16:
+        *lo = INT16_MIN;
+        *hi = INT16_MAX;
+        break;
+    case CAN_CH_U16:
+        *lo = 0;
+        *hi = UINT16_MAX;
+        break;
+    case CAN_CH_I8:
+        *lo = INT8_MIN;
+        *hi = INT8_MAX;
+        break;
+    default:                            /* CAN_CH_U8 */
+        *lo = 0;
+        *hi = UINT8_MAX;
+        break;
+    }
+}
+
+/* float -> int64_t, truncated toward zero, limited to the int64_t range, NaN gives 0. Integer math only: the compiler's
+ * own conversion to a 64 bit integer goes through double routines, which this CPU does in slow software. */
+static int64_t float_to_i64(float f)
+{
+    uint32_t b = float_to_u32(f);
+    uint32_t mant = (b & 0x7FFFFFU) | 0x800000U;
+    uint32_t biased = (b >> 23) & 0xFFU;
+    int32_t e = (int32_t)biased - 127;              /* the value is mant * 2^(e - 23) */
+    uint64_t mag;
+
+    if (biased == 0xFFU && (b & 0x7FFFFFU) != 0U) {
+        return 0;                                   /* NaN */
+    }
+    if (e < 0) {
+        return 0;                                   /* |f| < 1 */
+    }
+    if (e >= 63) {
+        return (b >> 31) != 0U ? INT64_MIN : INT64_MAX;
+    }
+    mag = (e >= 23) ? ((uint64_t)mant << (uint32_t)(e - 23)) : ((uint64_t)mant >> (uint32_t)(23 - e));
+    return (b >> 31) != 0U ? -(int64_t)mag : (int64_t)mag;
+}
+
+/* int64_t -> float, nearest enough (two roundings at most), integer and float math only. */
+static float i64_to_float(int64_t v)
+{
+    uint64_t mag = (v < 0) ? (0U - (uint64_t)v) : (uint64_t)v;
+    float f = (float)(uint32_t)(mag >> 32) * 4294967296.0f + (float)(uint32_t)mag;
+
+    return v < 0 ? -f : f;
+}
+
+/* Round to nearest (halves away from zero) and limit to lo..hi; NaN gives 0. */
+static int64_t to_int(float q, int64_t lo, int64_t hi)
+{
+    float a;
+    uint32_t u;
     int64_t t;
-    double frac;
 
     if (isnan(q)) {
         return 0;
     }
-    if (q >= (double)hi) {
+    if (q >= (float)hi) {
         return hi;
     }
-    if (q <= (double)lo) {
+    if (q <= (float)lo) {
         return lo;
     }
-    t = (int64_t)q;                     /* |q| < 2^32 here, truncates toward zero */
-    frac = q - (double)t;
-    if (frac >= 0.5) {
-        t++;
-    } else if (frac <= -0.5) {
-        t--;
+    a = fabsf(q);                       /* a < 2^32 here: the compiler converts it to a uint32_t in hardware */
+    u = (uint32_t)a;
+    if (a - (float)u >= 0.5f) {         /* exact */
+        u++;                            /* u + 1 <= 2^32 does not overflow: the largest a is below 2^32 - 256 + 0.5 */
     }
+    t = (q < 0.0f) ? -(int64_t)u : (int64_t)u;
     return t < lo ? lo : (t > hi ? hi : t);
 }
 
-static float to_float(double v, double q)
+static float to_float(float v, float q)
 {
     if (isnan(q)) {
         return u32_to_float(0x7FC00000UL);
     }
-    if (isinf(q)) {
-        if (isinf(v)) {
-            return q > 0.0 ? u32_to_float(0x7F800000UL) : u32_to_float(0xFF800000UL);
-        }
-        return q > 0.0 ? FLT_MAX : -FLT_MAX;            /* finite value, scale too small for a float */
+    if (isinf(q) && !isinf(v)) {        /* finite value, scale too small for a float */
+        return q > 0.0f ? FLT_MAX : -FLT_MAX;
     }
-    if (q > (double)FLT_MAX) {
-        return FLT_MAX;
-    }
-    if (q < -(double)FLT_MAX) {
-        return -FLT_MAX;
-    }
-    return (float)q;
+    return q;
 }
 
-void can_ch_pack(const struct can_ch_desc *d, const double *values, uint8_t frame[8])
+static uint32_t clamp_bits(uint32_t type, int64_t r)
+{
+    int64_t lo, hi;
+
+    type_range(type, &lo, &hi);
+    return (uint32_t)(r < lo ? lo : (r > hi ? hi : r));
+}
+
+static void put_bits(uint8_t frame[8], uint32_t off, uint32_t sz, uint32_t raw)
+{
+    for (uint32_t b = 0; b < sz; b++) {
+        frame[off + b] = (uint8_t)(raw >> (8U * b));
+    }
+}
+
+void can_ch_pack(const struct can_ch_desc *d, const float *values, uint8_t frame[8])
 {
     uint32_t off = 0;
 
@@ -348,82 +419,112 @@ void can_ch_pack(const struct can_ch_desc *d, const double *values, uint8_t fram
     for (uint32_t i = 0; i < d->fields && i < CAN_CH_FIELDS_MAX; i++) {
         const struct can_ch_field *f = &d->field[i];
         uint32_t sz = can_ch_type_size(f->type);
-        double q = values[i] / (double)scale_of(f);
+        float q = values[i] / scale_of(f);
         uint32_t raw;
+        int64_t lo, hi;
 
         if (sz == 0U || off + sz > 8U) {
             break;
         }
-        switch (f->type) {
-        case CAN_CH_F32:
+        if (f->type == CAN_CH_F32) {
             raw = float_to_u32(to_float(values[i], q));
-            break;
-        case CAN_CH_I32:
-            raw = (uint32_t)(int32_t)to_int(q, INT32_MIN, INT32_MAX);
-            break;
-        case CAN_CH_U32:
-            raw = (uint32_t)to_int(q, 0, (int64_t)UINT32_MAX);
-            break;
-        case CAN_CH_I16:
-            raw = (uint32_t)(int32_t)to_int(q, INT16_MIN, INT16_MAX);
-            break;
-        case CAN_CH_U16:
-            raw = (uint32_t)to_int(q, 0, UINT16_MAX);
-            break;
-        case CAN_CH_I8:
-            raw = (uint32_t)(int32_t)to_int(q, INT8_MIN, INT8_MAX);
-            break;
-        default:
-            raw = (uint32_t)to_int(q, 0, UINT8_MAX);
-            break;
+        } else {
+            type_range(f->type, &lo, &hi);
+            raw = (uint32_t)to_int(q, lo, hi);
         }
-        for (uint32_t b = 0; b < sz; b++) {
-            frame[off + b] = (uint8_t)(raw >> (8U * b));
-        }
+        put_bits(frame, off, sz, raw);
         off += sz;
     }
 }
 
-double can_ch_unpack(const struct can_ch_desc *d, const uint8_t frame[8], uint32_t field)
+void can_ch_pack_raw(const struct can_ch_desc *d, const int64_t *raw, uint8_t frame[8])
+{
+    uint32_t off = 0;
+
+    memset(frame, 0, 8U);
+    if (d == NULL || raw == NULL) {
+        return;
+    }
+    for (uint32_t i = 0; i < d->fields && i < CAN_CH_FIELDS_MAX; i++) {
+        const struct can_ch_field *f = &d->field[i];
+        uint32_t sz = can_ch_type_size(f->type);
+        uint32_t bits;
+
+        if (sz == 0U || off + sz > 8U) {
+            break;
+        }
+        bits = (f->type == CAN_CH_F32) ? float_to_u32(i64_to_float(raw[i])) : clamp_bits(f->type, raw[i]);
+        put_bits(frame, off, sz, bits);
+        off += sz;
+    }
+}
+
+/* The bits of one field, and its size; false for a bad argument. */
+static bool field_bits(const struct can_ch_desc *d, const uint8_t frame[8], uint32_t field, uint32_t *bits)
 {
     uint32_t off = 0, raw = 0, sz;
-    double v;
 
     if (d == NULL || frame == NULL || field >= d->fields || field >= CAN_CH_FIELDS_MAX) {
-        return (double)NAN;
+        return false;
     }
     for (uint32_t i = 0; i < field; i++) {
         off += can_ch_type_size(d->field[i].type);
     }
     sz = can_ch_type_size(d->field[field].type);
     if (sz == 0U || off + sz > 8U) {
-        return (double)NAN;
+        return false;
     }
     for (uint32_t b = 0; b < sz; b++) {
         raw |= (uint32_t)frame[off + b] << (8U * b);
     }
-    switch (d->field[field].type) {
-    case CAN_CH_F32:
-        v = (double)u32_to_float(raw);
-        break;
+    *bits = raw;
+    return true;
+}
+
+/* The integer in the bits of a non-float field, sign extended for the signed types. */
+static int64_t int_of(uint32_t type, uint32_t raw)
+{
+    switch (type) {
     case CAN_CH_I32:
-        v = (double)(int32_t)raw;
-        break;
-    case CAN_CH_U32:
-        v = (double)raw;
-        break;
+        return (int32_t)raw;
     case CAN_CH_I16:
-        v = (double)(int16_t)(uint16_t)raw;
-        break;
-    case CAN_CH_U16:
-        v = (double)(uint16_t)raw;
-        break;
+        return (int16_t)(uint16_t)raw;
     case CAN_CH_I8:
-        v = (double)(int8_t)(uint8_t)raw;
-        break;
-    default:
-        v = (double)(uint8_t)raw;
-        break;
+        return (int8_t)(uint8_t)raw;
+    case CAN_CH_U16:
+        return (uint16_t)raw;
+    case CAN_CH_U8:
+        return (uint8_t)raw;
+    default:                            /* CAN_CH_U32 */
+        return raw;
     }
-    return v * (double)scale_of(&d->field[field]);
+}
+
+float can_ch_unpack(const struct can_ch_desc *d, const uint8_t frame[8], uint32_t field)
+{
+    uint32_t raw;
+    float v;
+
+    if (!field_bits(d, frame, field, &raw)) {
+        return NAN;
+    }
+    if (d->field[field].type == CAN_CH_F32) {
+        v = u32_to_float(raw);
+    } else {
+        v = i64_to_float(int_of(d->field[field].type, raw));
+    }
+    return v * scale_of(&d->field[field]);
+}
+
+int64_t can_ch_unpack_raw(const struct can_ch_desc *d, const uint8_t frame[8], uint32_t field)
+{
+    uint32_t raw;
+
+    if (!field_bits(d, frame, field, &raw)) {
+        return 0;
+    }
+    if (d->field[field].type == CAN_CH_F32) {
+        return float_to_i64(u32_to_float(raw));
+    }
+    return int_of(d->field[field].type, raw);
 }

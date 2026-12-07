@@ -12,7 +12,7 @@
 #define LOG_LINE_MAX    120U
 #define FIELD_WIDTH_MAX 255U            /* wider fields are cut: keeps a bad format from stalling the app */
 #define FLOAT_PREC_MAX  9U              /* 10^9 still fits comfortably in 32 bits */
-#define FLOAT_INT_MAX   1e18            /* integer part must fit in a uint64_t */
+#define FLOAT_INT_MAX   1e18f           /* integer part must fit in a uint64_t */
 
 /* ---- node_vformat ---- */
 
@@ -92,12 +92,12 @@ static void fmt_integer(struct out *o, const struct spec *s, unsigned long mag, 
 }
 
 /*
- * %f without libm. A double is m * 2^-shift (m has 53 bits). The fraction r = m mod 2^shift is multiplied by 10^prec
- * with exact integer arithmetic (a 128 bit product done by hand) and shifted down, so rounding is exact like
- * printf's: half to even on exact ties (2.5 -> "2"), and 0.15 is below the tie because the double is really
- * 0.1499999999999999944...
+ * %f without libm and without any double arithmetic. A float is m * 2^-shift (m has 24 bits). The fraction
+ * r = m mod 2^shift is multiplied by 10^prec with exact integer arithmetic (r < 2^24 and 10^prec < 2^30, so the
+ * product fits in 64 bits) and shifted down, so rounding is exact like printf's: half to even on exact ties
+ * (2.5 -> "2"), and 0.15f is below the tie because the float is really 0.1500000059604644775...
  */
-static void fmt_double(struct out *o, const struct spec *s, double v)
+static void fmt_float(struct out *o, const struct spec *s, float v)
 {
     char tmp[48];
     size_t n;
@@ -112,7 +112,7 @@ static void fmt_double(struct out *o, const struct spec *s, double v)
         v = -v;
     }
     if (v > FLOAT_INT_MAX) {
-        bool is_inf = v > DBL_MAX;
+        bool is_inf = v > FLT_MAX;
         out_field(o, s, is_inf ? sign : "", 0U, is_inf ? "inf" : "ovf", 3U, false);
         return;
     }
@@ -126,16 +126,16 @@ static void fmt_double(struct out *o, const struct spec *s, double v)
         scale *= 10U;
     }
 
-    uint64_t bits;
+    uint32_t bits;
     memcpy(&bits, &v, sizeof(bits));
-    int32_t expo = (int32_t)((bits >> 52) & 0x7FFU);
-    uint64_t m = bits & 0xFFFFFFFFFFFFFULL;
+    int32_t expo = (int32_t)((bits >> 23) & 0xFFU);
+    uint64_t m = bits & 0x7FFFFFU;
     if (expo != 0) {
-        m |= 1ULL << 52;
+        m |= 1ULL << 23;
     } else {
         expo = 1;                       /* subnormal */
     }
-    int32_t shift = 1075 - expo;        /* v = m / 2^shift */
+    int32_t shift = 150 - expo;         /* v = m / 2^shift */
 
     uint64_t ip;
     uint64_t frac = 0;                  /* the digits after the point */
@@ -149,24 +149,14 @@ static void fmt_double(struct out *o, const struct spec *s, double v)
             ip = m >> shift;
             r = m & ((1ULL << shift) - 1U);
         }
-        if (shift < 84) {               /* from 84 on, r * scale < 2^83 is below one half: rounds down to 0 */
-            uint64_t a = (r >> 32) * scale;
-            uint64_t b = (r & 0xFFFFFFFFU) * scale;
-            uint64_t low = (a << 32) + b;
-            uint64_t high = (a >> 32) + ((low < (a << 32)) ? 1U : 0U);      /* product = high:low */
+        if (shift < 63) {               /* from 63 on, r * scale < 2^54 is below one half: rounds down to 0 */
+            uint64_t p = r * scale;
             uint32_t sh = (uint32_t)shift;
-            uint32_t hb = sh - 1U;                                          /* position of the "one half" bit */
-            bool half_bit;
-            bool below;                                                     /* anything non-zero under that bit */
+            uint32_t hb = sh - 1U;      /* position of the "one half" bit */
+            bool half_bit = ((p >> hb) & 1U) != 0U;
+            bool below = hb > 0U && (p & ((1ULL << hb) - 1U)) != 0U;       /* anything non-zero under that bit */
 
-            frac = (sh < 64U) ? ((low >> sh) | (high << (64U - sh))) : (high >> (sh - 64U));
-            if (hb < 64U) {
-                half_bit = ((low >> hb) & 1U) != 0U;
-                below = hb > 0U && (low & ((1ULL << hb) - 1U)) != 0U;
-            } else {
-                half_bit = ((high >> (hb - 64U)) & 1U) != 0U;
-                below = low != 0U || (high & ((1ULL << (hb - 64U)) - 1U)) != 0U;
-            }
+            frac = p >> sh;
             uint64_t last = (prec == 0U) ? ip : frac;                       /* the digit that decides "to even" */
             round_up = half_bit && (below || (last & 1U) != 0U);
         }
@@ -284,7 +274,9 @@ size_t node_vformat(char *buf, size_t size, const char *fmt, va_list ap)
             break;
         }
         case 'f':
-            fmt_double(&o, &s, va_arg(ap, double));
+            /* C passes a float to "..." as a double. Take it as that and drop to float at once: the only double
+             * routine linked is the conversion, no double arithmetic. */
+            fmt_float(&o, &s, (float)va_arg(ap, double));
             break;
         case '%':
             out_ch(&o, '%');
@@ -658,27 +650,49 @@ bool node_channel(uint32_t channel, const char *name, const struct node_field *f
     return result <= 1;
 }
 
-bool node_send_values(uint32_t channel, const double *values, size_t count)
+/* The checks node_send_values() and node_send_raw_values() share. true: d is the channel's description. */
+static bool send_check(uint32_t channel, size_t count, const void *values, struct can_ch_desc *d, const char *what)
+{
+    if (channel >= NODE_CHANNELS) {
+        complain(true, channel, "%s: channel %u does not exist, use 0 to %u", what, (unsigned)channel,
+                 (unsigned)(NODE_CHANNELS - 1U));
+        return false;
+    }
+    if (!node_channel_desc(channel, d)) {
+        complain(true, channel, "%s(%u): channel %u is not registered. Call node_channel(%u, ...) in "
+                 "user_setup() first", what, (unsigned)channel, (unsigned)channel, (unsigned)channel);
+        return false;
+    }
+    if (count != d->fields || values == NULL) {
+        complain(true, channel, "%s(%u): %u values given but channel %u (%s) has %u fields", what, (unsigned)channel,
+                 (unsigned)count, (unsigned)channel, d->name, (unsigned)d->fields);
+        return false;
+    }
+    return true;
+}
+
+bool node_send_values(uint32_t channel, const float *values, size_t count)
 {
     struct can_ch_desc d;
     uint8_t frame[8];
 
-    if (channel >= NODE_CHANNELS) {
-        complain(true, channel, "node_send: channel %u does not exist, use 0 to %u", (unsigned)channel,
-                 (unsigned)(NODE_CHANNELS - 1U));
-        return false;
-    }
-    if (!node_channel_desc(channel, &d)) {
-        complain(true, channel, "node_send(%u): channel %u is not registered. Call node_channel(%u, ...) in "
-                 "user_setup() first", (unsigned)channel, (unsigned)channel, (unsigned)channel);
-        return false;
-    }
-    if (count != d.fields || values == NULL) {
-        complain(true, channel, "node_send(%u): %u values given but channel %u (%s) has %u fields", (unsigned)channel,
-                 (unsigned)count, (unsigned)channel, d.name, (unsigned)d.fields);
+    if (!send_check(channel, count, values, &d, "node_send")) {
         return false;
     }
     can_ch_pack(&d, values, frame);
+    node_port_can_send(channel, frame);
+    return true;
+}
+
+bool node_send_raw_values(uint32_t channel, const int64_t *raw, size_t count)
+{
+    struct can_ch_desc d;
+    uint8_t frame[8];
+
+    if (!send_check(channel, count, raw, &d, "node_send_raw")) {
+        return false;
+    }
+    can_ch_pack_raw(&d, raw, frame);
     node_port_can_send(channel, frame);
     return true;
 }
@@ -690,30 +704,51 @@ static uint32_t get_u32(const uint8_t *p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-double node_get(const struct node_field *fields, size_t count, const uint8_t data[8], size_t index)
+/* Check a field table and build the description the unpack functions need. false: bad arguments (logged). */
+static bool get_desc(const struct node_field *fields, size_t count, const uint8_t data[8], size_t index,
+                     const char *what, struct can_ch_desc *d)
 {
-    struct can_ch_desc d;
     uint32_t bytes = 0;
 
     if (fields == NULL || data == NULL || count < 1U || count > CAN_CH_FIELDS_MAX || index >= count) {
-        complain(true, NODE_CHANNELS, "node_get: index %u is not a field of this table (%u fields)", (unsigned)index,
+        complain(true, NODE_CHANNELS, "%s: index %u is not a field of this table (%u fields)", what, (unsigned)index,
                  (unsigned)count);
-        return 0.0;
+        return false;
     }
-    memset(&d, 0, sizeof(d));                       /* only the types and scales matter for unpacking */
-    d.fields = (uint8_t)count;
+    memset(d, 0, sizeof(*d));                       /* only the types and scales matter for unpacking */
+    d->fields = (uint8_t)count;
     for (size_t i = 0; i < count; i++) {
         uint32_t size = type_size(fields[i].type);
 
         bytes += size;
         if (size == 0U || bytes > 8U) {
-            complain(true, NODE_CHANNELS, "node_get: the field table is not valid (a bad type, or more than 8 bytes)");
-            return 0.0;
+            complain(true, NODE_CHANNELS, "%s: the field table is not valid (a bad type, or more than 8 bytes)", what);
+            return false;
         }
-        d.field[i].type = (uint8_t)fields[i].type;
-        d.field[i].scale = fields[i].scale;
+        d->field[i].type = (uint8_t)fields[i].type;
+        d->field[i].scale = fields[i].scale;
+    }
+    return true;
+}
+
+float node_get(const struct node_field *fields, size_t count, const uint8_t data[8], size_t index)
+{
+    struct can_ch_desc d;
+
+    if (!get_desc(fields, count, data, index, "node_get", &d)) {
+        return 0.0f;
     }
     return can_ch_unpack(&d, data, (uint32_t)index);
+}
+
+int64_t node_get_raw(const struct node_field *fields, size_t count, const uint8_t data[8], size_t index)
+{
+    struct can_ch_desc d;
+
+    if (!get_desc(fields, count, data, index, "node_get_raw", &d)) {
+        return 0;
+    }
+    return can_ch_unpack_raw(&d, data, (uint32_t)index);
 }
 
 float node_get_f32(const uint8_t data[8], uint32_t index)

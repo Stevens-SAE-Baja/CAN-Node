@@ -202,46 +202,131 @@ static void mk(struct can_ch_desc *d, uint32_t t, float scale)
     d->field[0].scale = scale;
 }
 
-static double rt(uint32_t t, float scale, double v)
+static double rt(uint32_t t, float scale, float v)
 {
     struct can_ch_desc d;
     uint8_t fr[8];
 
     mk(&d, t, scale);
     can_ch_pack(&d, &v, fr);
-    return can_ch_unpack(&d, fr, 0);
+    return (double)can_ch_unpack(&d, fr, 0);
+}
+
+/* Raw path: pack one raw value, return the raw value read back (exact). */
+static int64_t rr(uint32_t t, int64_t v)
+{
+    struct can_ch_desc d;
+    uint8_t fr[8];
+
+    mk(&d, t, 0.5f);                    /* the scale must not matter */
+    can_ch_pack_raw(&d, &v, fr);
+    return can_ch_unpack_raw(&d, fr, 0);
+}
+
+static void test_raw(void)
+{
+    /* exact 32 bit integers: float cannot do this above 2^24 */
+    assert(rr(CAN_CH_I32, 2147483647LL) == 2147483647LL && rr(CAN_CH_I32, -2147483647LL) == -2147483647LL);
+    assert(rr(CAN_CH_I32, -2147483648LL) == -2147483648LL);
+    assert(rr(CAN_CH_I32, 2147483648LL) == 2147483647LL && rr(CAN_CH_I32, -2147483649LL) == -2147483648LL);
+    assert(rr(CAN_CH_U32, 4294967295LL) == 4294967295LL && rr(CAN_CH_U32, 4294967294LL) == 4294967294LL);
+    assert(rr(CAN_CH_U32, 4294967296LL) == 4294967295LL && rr(CAN_CH_U32, -1) == 0 && rr(CAN_CH_U32, 16777217LL) == 16777217LL);
+    assert(rr(CAN_CH_I32, 16777217LL) == 16777217LL && rr(CAN_CH_I32, INT64_MAX) == INT32_MAX && rr(CAN_CH_I32, INT64_MIN) == INT32_MIN);
+    assert(rr(CAN_CH_I16, 40000) == 32767 && rr(CAN_CH_I16, -40000) == -32768 && rr(CAN_CH_I16, -2) == -2);
+    assert(rr(CAN_CH_U16, 70000) == 65535 && rr(CAN_CH_U16, -1) == 0 && rr(CAN_CH_U16, 65535) == 65535);
+    assert(rr(CAN_CH_I8, 200) == 127 && rr(CAN_CH_I8, -200) == -128 && rr(CAN_CH_I8, -128) == -128);
+    assert(rr(CAN_CH_U8, 255) == 255 && rr(CAN_CH_U8, 256) == 255 && rr(CAN_CH_U8, -5) == 0);
+    /* F32: the raw value is converted to float, read back truncated */
+    assert(rr(CAN_CH_F32, 1234) == 1234 && rr(CAN_CH_F32, -77) == -77);
+    {
+        struct can_ch_desc d;
+        uint8_t fr[8];
+        float f = -2.75f;
+        float back;
+
+        mk(&d, CAN_CH_F32, 4.0f);
+        can_ch_pack(&d, &f, fr);                    /* float -2.75 / 4 on the wire */
+        assert(can_ch_unpack_raw(&d, fr, 0) == 0);  /* -0.6875 truncated */
+        back = can_ch_unpack(&d, fr, 0);
+        assert(back == -2.75f);
+        f = 3.99f;
+        mk(&d, CAN_CH_F32, 0);
+        can_ch_pack(&d, &f, fr);
+        assert(can_ch_unpack_raw(&d, fr, 0) == 3);
+        f = NAN;
+        can_ch_pack(&d, &f, fr);
+        assert(can_ch_unpack_raw(&d, fr, 0) == 0);
+        f = INFINITY;
+        can_ch_pack(&d, &f, fr);
+        assert(can_ch_unpack_raw(&d, fr, 0) == INT64_MAX);
+        f = -1e30f;
+        can_ch_pack(&d, &f, fr);
+        assert(can_ch_unpack_raw(&d, fr, 0) == INT64_MIN);
+    }
+    /* the lat_e7 example: 4 bytes each, a position needs two I32 fields; the scale is 1e-7 degrees */
+    {
+        struct can_ch_desc d;
+        uint8_t fr[8];
+        int64_t e7[2] = { 473456789LL, -1223456789LL };     /* 47.3456789 N, 122.3456789 W */
+        float deg[2] = { 47.3456789f, -122.3456789f };
+
+        memset(&d, 0, sizeof(d));
+        strcpy(d.name, "pos");
+        d.fields = 2;
+        d.field[0].type = CAN_CH_I32; strcpy(d.field[0].name, "lat"); d.field[0].scale = 1e-7f;
+        d.field[1].type = CAN_CH_I32; strcpy(d.field[1].name, "lon"); d.field[1].scale = 1e-7f;
+        can_ch_pack_raw(&d, e7, fr);
+        assert(can_ch_unpack_raw(&d, fr, 0) == 473456789LL && can_ch_unpack_raw(&d, fr, 1) == -1223456789LL);
+        assert(fabsf(can_ch_unpack(&d, fr, 0) - 47.3456789f) < 1e-5f && fabsf(can_ch_unpack(&d, fr, 1) + 122.3456789f) < 1e-4f);
+        can_ch_pack(&d, deg, fr);                   /* the float path: only about 0.5 m, not exact */
+        assert(llabs(can_ch_unpack_raw(&d, fr, 0) - 473456789LL) < 5000);
+        assert(can_ch_unpack_raw(&d, fr, 2) == 0 && can_ch_unpack_raw(&d, fr, 99) == 0);
+    }
+    /* UTC ms of a day: 86 399 999 is not exact in a float, exact in the raw path */
+    assert(rr(CAN_CH_U32, 86399999LL) == 86399999LL && rr(CAN_CH_U32, 86399999LL) != (int64_t)(float)86399999);
+    /* the raw path takes NULL and bad descriptions without trouble */
+    {
+        uint8_t fr[8];
+        int64_t v = 5;
+
+        can_ch_pack_raw(NULL, &v, fr);
+        assert(fr[0] == 0 && fr[7] == 0);
+        assert(can_ch_unpack_raw(NULL, fr, 0) == 0);
+    }
 }
 
 static void test_values(void)
 {
     /* integer limits and rounding, scale 0 = 1 */
     assert(rt(CAN_CH_U8, 0, 255) == 255 && rt(CAN_CH_U8, 0, 256) == 255 && rt(CAN_CH_U8, 0, -1) == 0);
-    assert(rt(CAN_CH_I8, 0, -128) == -128 && rt(CAN_CH_I8, 0, -1000) == -128 && rt(CAN_CH_I8, 0, 1e30) == 127);
-    assert(rt(CAN_CH_U16, 0, 65535) == 65535 && rt(CAN_CH_U16, 0, 1e9) == 65535);
-    assert(rt(CAN_CH_I16, 0, -32768) == -32768 && rt(CAN_CH_I16, 0, 32767.4) == 32767 && rt(CAN_CH_I16, 0, -1e99) == -32768);
-    assert(rt(CAN_CH_U32, 0, 4294967295.0) == 4294967295.0 && rt(CAN_CH_U32, 0, 1e300) == 4294967295.0);
-    assert(rt(CAN_CH_I32, 0, -2147483648.0) == -2147483648.0 && rt(CAN_CH_I32, 0, 2147483647.0) == 2147483647.0);
-    assert(rt(CAN_CH_I32, 0, 3e9) == 2147483647.0 && rt(CAN_CH_I32, 0, -3e9) == -2147483648.0);
-    assert(rt(CAN_CH_I16, 0, 1.4) == 1 && rt(CAN_CH_I16, 0, 1.5) == 2 && rt(CAN_CH_I16, 0, 1.6) == 2);
-    assert(rt(CAN_CH_I16, 0, -1.4) == -1 && rt(CAN_CH_I16, 0, -1.5) == -2 && rt(CAN_CH_I16, 0, -1.6) == -2);
-    assert(rt(CAN_CH_I16, 0, 0.49999999999999994) == 0);
-    assert(rt(CAN_CH_U8, 0, 0.4) == 0 && rt(CAN_CH_U8, 0, 0.5) == 1);
+    assert(rt(CAN_CH_I8, 0, -128) == -128 && rt(CAN_CH_I8, 0, -1000) == -128 && rt(CAN_CH_I8, 0, 1e30f) == 127);
+    assert(rt(CAN_CH_U16, 0, 65535) == 65535 && rt(CAN_CH_U16, 0, 1e9f) == 65535);
+    assert(rt(CAN_CH_I16, 0, -32768) == -32768 && rt(CAN_CH_I16, 0, 32767.4f) == 32767 && rt(CAN_CH_I16, 0, -1e30f) == -32768);
+    /* 32 bit integers come back as the nearest float (2^32 and 2^31): exact values need the raw functions */
+    assert(rt(CAN_CH_U32, 0, 4294967295.0f) == 4294967296.0 && rt(CAN_CH_U32, 0, 1e30f) == 4294967296.0);
+    assert(rt(CAN_CH_I32, 0, -2147483648.0f) == -2147483648.0 && rt(CAN_CH_I32, 0, 2147483647.0f) == 2147483648.0);
+    assert(rt(CAN_CH_I32, 0, 3e9f) == 2147483648.0 && rt(CAN_CH_I32, 0, -3e9f) == -2147483648.0);
+    assert(rt(CAN_CH_I32, 0, 1000000.0f) == 1000000.0 && rt(CAN_CH_U32, 0, 16777216.0f) == 16777216.0);
+    assert(rt(CAN_CH_I16, 0, 1.4f) == 1 && rt(CAN_CH_I16, 0, 1.5f) == 2 && rt(CAN_CH_I16, 0, 1.6f) == 2);
+    assert(rt(CAN_CH_I16, 0, -1.4f) == -1 && rt(CAN_CH_I16, 0, -1.5f) == -2 && rt(CAN_CH_I16, 0, -1.6f) == -2);
+    assert(rt(CAN_CH_I16, 0, 0.49999997f) == 0);
+    assert(rt(CAN_CH_U8, 0, 0.4f) == 0 && rt(CAN_CH_U8, 0, 0.5f) == 1);
     /* NaN and inf */
     assert(rt(CAN_CH_I16, 0, NAN) == 0 && rt(CAN_CH_U32, 0, NAN) == 0 && rt(CAN_CH_I8, 1, NAN) == 0);
     assert(rt(CAN_CH_I16, 0, INFINITY) == 32767 && rt(CAN_CH_I16, 0, -INFINITY) == -32768 && rt(CAN_CH_U16, 0, -INFINITY) == 0);
     assert(isnan(rt(CAN_CH_F32, 0, NAN)));
     assert(rt(CAN_CH_F32, 0, INFINITY) == INFINITY && rt(CAN_CH_F32, 0, -INFINITY) == -INFINITY);
-    assert(rt(CAN_CH_F32, 0, 1e300) == (double)FLT_MAX && rt(CAN_CH_F32, 0, -1e300) == -(double)FLT_MAX);
-    assert(rt(CAN_CH_F32, 1e-30f, 1e300) == (double)FLT_MAX * (double)1e-30f);
-    assert(rt(CAN_CH_I32, 1e-30f, 1e300) == 2147483647.0 * (double)1e-30f);    /* division overflows to inf */
+    assert(rt(CAN_CH_F32, 0, FLT_MAX) == (double)FLT_MAX && rt(CAN_CH_F32, 0, -FLT_MAX) == -(double)FLT_MAX);
+    assert(rt(CAN_CH_F32, 1e-30f, 1e30f) == (double)(FLT_MAX * 1e-30f));       /* division overflows to inf */
+    assert(rt(CAN_CH_I32, 1e-30f, 1e30f) == (double)(2147483648.0f * 1e-30f));
     /* scale */
-    assert(rt(CAN_CH_I16, 0.01f, 12.34) == (double)(int16_t)1234 * (double)0.01f);
+    assert(rt(CAN_CH_I16, 0.01f, 12.34f) == (double)((float)1234 * 0.01f));
     assert(rt(CAN_CH_U8, 0.5f, 100) == 100);
     assert(rt(CAN_CH_I16, -2.0f, 10) == 10);
-    assert(rt(CAN_CH_I16, 0.1f, 1e6) == 32767 * (double)0.1f);
-    assert(fabs(rt(CAN_CH_F32, 0.25f, 3.3) - 3.3) < 1e-6);
-    assert(fabs(rt(CAN_CH_F32, 0, 3.3) - 3.3) < 1e-6);
-    assert(rt(CAN_CH_F32, 0, 0.0) == 0.0);
+    assert(rt(CAN_CH_I16, 0.1f, 1e6f) == (double)((float)32767 * 0.1f));
+    assert(fabs(rt(CAN_CH_F32, 0.25f, 3.3f) - 3.3) < 1e-6);
+    assert(fabs(rt(CAN_CH_F32, 0, 3.3f) - 3.3) < 1e-6);
+    assert(rt(CAN_CH_F32, 0, 0.0f) == 0.0);
     /* raw extremes unpack: f32 of arbitrary bits never traps */
     for (int i = 0; i < 100000; i++) {
         struct can_ch_desc d;
@@ -252,12 +337,13 @@ static void test_values(void)
             fr[b] = (uint8_t)rnd();
         }
         (void)can_ch_unpack(&d, fr, 0);
+        (void)can_ch_unpack_raw(&d, fr, 0);
     }
     /* multi field packing, layout */
     {
         struct can_ch_desc d;
         uint8_t fr[8];
-        double v[3] = { 0x1234, -2, 200 };
+        float v[3] = { 0x1234, -2, 200 };
 
         memset(&d, 0, sizeof(d));
         strcpy(d.name, "m");
@@ -274,20 +360,33 @@ static void test_values(void)
     /* random descriptions: pack/unpack agrees within quantisation */
     for (int i = 0; i < 100000; i++) {
         struct can_ch_desc d;
-        double v[8];
+        float v[8];
+        int64_t r[8];
         uint8_t fr[8];
 
         rand_desc(&d);
         for (uint32_t k = 0; k < d.fields; k++) {
-            v[k] = ((double)(int32_t)rnd() / 1000.0);
+            v[k] = ((float)(int32_t)rnd() / 1000.0f);
+            r[k] = (int64_t)(int32_t)rnd();
         }
         can_ch_pack(&d, v, fr);
         for (uint32_t k = 0; k < d.fields; k++) {
-            double s = d.field[k].scale == 0.0f ? 1.0 : (double)d.field[k].scale, u = can_ch_unpack(&d, fr, k);
+            double s = d.field[k].scale == 0.0f ? 1.0 : (double)d.field[k].scale, u = (double)can_ch_unpack(&d, fr, k);
             if (d.field[k].type == CAN_CH_F32) {
                 assert(fabs(u - v[k]) <= fabs(v[k]) * 1e-6 + 1e-30 || isinf(u / s));
             } else {
                 assert(isfinite(u));
+            }
+        }
+        can_ch_pack_raw(&d, r, fr);                 /* raw: exact where the type holds the value */
+        for (uint32_t k = 0; k < d.fields; k++) {
+            int64_t got = can_ch_unpack_raw(&d, fr, k);
+            uint32_t t = d.field[k].type;
+
+            if (t == CAN_CH_I32) {
+                assert(got == r[k]);
+            } else if (t == CAN_CH_U32) {
+                assert(got == (r[k] < 0 ? 0 : r[k]));
             }
         }
     }
@@ -372,7 +471,8 @@ static void test_fuzz(void)
     /* fuzz of values: arbitrary descriptions structs (unchecked) must not trap */
     for (int i = 0; i < 1000000; i++) {
         struct can_ch_desc *d = malloc(sizeof(*d));
-        double v[8];
+        float v[8];
+        int64_t r[8];
         uint8_t fr[8];
 
         for (size_t k = 0; k < sizeof(*d); k++) {
@@ -380,12 +480,18 @@ static void test_fuzz(void)
         }
         for (int k = 0; k < 8; k++) {
             uint32_t m = rnd() % 8U;
-            v[k] = m == 0 ? NAN : m == 1 ? INFINITY : m == 2 ? -INFINITY : m == 3 ? 1e308 : m == 4 ? 5e-324 : (double)(int32_t)rnd() * 1e5;
+            v[k] = m == 0 ? NAN : m == 1 ? INFINITY : m == 2 ? -INFINITY : m == 3 ? FLT_MAX : m == 4 ? 1e-45f : (float)(int32_t)rnd() * 1e5f;
+            r[k] = (int64_t)(((uint64_t)rnd() << 32) | rnd());
         }
         (void)can_ch_check(d);
         can_ch_pack(d, v, fr);
         for (uint32_t k = 0; k < 10; k++) {
             (void)can_ch_unpack(d, fr, k);
+            (void)can_ch_unpack_raw(d, fr, k);
+        }
+        can_ch_pack_raw(d, r, fr);
+        for (uint32_t k = 0; k < 10; k++) {
+            (void)can_ch_unpack_raw(d, fr, k);
         }
         free(d);
     }
@@ -408,6 +514,7 @@ int main(void)
     test_roundtrip_desc();
     test_pieces();
     test_values();
+    test_raw();
     test_fuzz();
     test_node_commands();
     puts("can_channels: all tests passed");

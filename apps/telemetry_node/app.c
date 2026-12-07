@@ -3,6 +3,8 @@
  * and sends their data on ordinary channels with the well-known names of std_channels.h. The dashboard finds them by
  * name, on any node. Nothing here is special: your own data goes the same way, so to send your sensor next to the GPS
  * and IMU, add a channel 10 (a field table, node_channel() in user_setup(), node_send() in user_loop()).
+ * The GPS and IMU driver values are integers in the units of the field tables, so they go out with node_send_raw():
+ * exact, and without any float conversion.
  *
  * The app decides WHEN a channel is due:
  *   GPS  gps_pos + gps_vel for each new position (after the first fix), gps_fix + gps_time with it or once a second
@@ -58,17 +60,24 @@ static void gps_send_group(const struct gps_fix_snapshot *g, uint32_t now, bool 
     uint32_t hms = g->utc_hhmmss;
     uint32_t utc_ms = (hms / 10000U) * 3600000U + ((hms / 100U) % 100U) * 60000U + (hms % 100U) * 1000U + g->utc_ms;
     uint32_t day = g->date_ddmmyy / 10000U, month = (g->date_ddmmyy / 100U) % 100U, year = 2000U + g->date_ddmmyy % 100U;
-    double age_s = g->have_fix_ever ? (now - g->last_fix_ms) / 1000.0 : STD_GPS_AGE_MAX_S;
+    uint32_t age_raw = 65535U;                  /* 0.1 s units; the largest value = never or longer than 6553.5 s */
+
+    if (g->have_fix_ever) {
+        uint32_t age_ms = now - g->last_fix_ms;
+
+        age_raw = (age_ms >= 0xFFFFFF00U) ? 65535U : (age_ms + 50U) / 100U;     /* the channel limits it to 65535 */
+    }
 
     if (day < 1U || day > 31U || month < 1U || month > 12U) {
         day = month = year = 0;
     }
     if (with_position) {
-        node_send(CH_GPS_POS, g->lat_e7 * 1e-7, g->lon_e7 * 1e-7);
-        node_send(CH_GPS_VEL, g->alt_cm / 100.0, g->speed_mmps / 1000.0, g->course_x100 / 100.0);
+        /* The field scales are the driver's units (1e-7 deg, cm, 0.01 deg, 0.01 HDOP): raw, exact, no float math. */
+        node_send_raw(CH_GPS_POS, g->lat_e7, g->lon_e7);
+        node_send_raw(CH_GPS_VEL, g->alt_cm, (g->speed_mmps + 5) / 10, g->course_x100);    /* speed: mm/s -> 0.01 m/s */
     }
-    node_send(CH_GPS_FIX, g->fix_valid, g->fix_quality, g->satellites, g->hdop_x100 / 100.0, age_s);
-    node_send(CH_GPS_TIME, utc_ms, day, month, year);
+    node_send_raw(CH_GPS_FIX, g->fix_valid, g->fix_quality, g->satellites, g->hdop_x100, age_raw);
+    node_send_raw(CH_GPS_TIME, utc_ms, day, month, year);
 }
 
 static void gps_step(uint32_t now)
@@ -165,30 +174,30 @@ static void peak_add(const struct imu_snapshot *s)
     }
 }
 
-static double peak_value(void)
+static float peak_value(void)
 {
     uint32_t max = 0;
 
     for (uint32_t i = 0; i < PEAK_SLOTS; i++) {
         max = (peak_sq[i] > max) ? peak_sq[i] : max;
     }
-    return sqrtf((float)max) * 0.01;
+    return sqrtf((float)max) * 0.01f;
 }
 
 /* Each channel only once its sensor has produced a sample. */
 static void imu_send_samples(const struct imu_snapshot *s)
 {
     if (s->accel_count != 0U) {
-        node_send(CH_IMU_ACC, s->accel[0] * 0.01, s->accel[1] * 0.01, s->accel[2] * 0.01, s->accel_acc);
+        node_send_raw(CH_IMU_ACC, s->accel[0], s->accel[1], s->accel[2], s->accel_acc);     /* units match the table */
     }
     if (s->lin_count != 0U) {
-        node_send(CH_IMU_LIN, s->lin[0] * 0.01, s->lin[1] * 0.01, s->lin[2] * 0.01, s->lin_acc);
+        node_send_raw(CH_IMU_LIN, s->lin[0], s->lin[1], s->lin[2], s->lin_acc);
     }
     if (s->gyro_count != 0U) {
-        node_send(CH_IMU_GYRO, s->gyro[0] * 0.1, s->gyro[1] * 0.1, s->gyro[2] * 0.1, s->gyro_acc);
+        node_send_raw(CH_IMU_GYRO, s->gyro[0], s->gyro[1], s->gyro[2], s->gyro_acc);
     }
     if (s->quat_count != 0U) {
-        node_send(CH_IMU_QUAT, s->quat[0] / 16384.0, s->quat[1] / 16384.0, s->quat[2] / 16384.0, s->quat[3] / 16384.0);
+        node_send_raw(CH_IMU_QUAT, s->quat[0], s->quat[1], s->quat[2], s->quat[3]);
     }
 }
 
@@ -220,8 +229,8 @@ static void imu_step(uint32_t now)
     }
     if (reached(now, imu_next_stat_ms)) {                   /* also while the sensor is missing: it says so */
         imu_next_stat_ms += 1000U;
-        node_send(CH_IMU_STAT, s.state, s.quat_acc, s.heading_acc_x100 / 100.0, s.resets, s.i2c_errors,
-                  TELEMETRY_IMU_RATE_HZ);
+        node_send_raw(CH_IMU_STAT, s.state, s.quat_acc, s.heading_acc_x100, s.resets, s.i2c_errors,
+                      TELEMETRY_IMU_RATE_HZ);
     }
 }
 
