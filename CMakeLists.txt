@@ -89,6 +89,7 @@ stm32h5_threadx_firmware(can_node
         Core/Src/ota_port.c
         Core/Src/wdg.c
         harness/Src/node_common.c
+        harness/Src/node_float.c
         harness/Src/node_sched.c
         common/Src/can_channels.c
         harness/Src/node_board.c
@@ -104,9 +105,14 @@ target_include_directories(can_node PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common/I
 target_compile_definitions(can_node PRIVATE CAN_NODE_ID=${CFG_NODE_ID} APP_LOOP_MS=${APP_LOOP_MS}
     APP_NAME="${APP_NAME}")
 # Only app and driver code gets these: a student's slip should stop the build, not become a warning in a log.
-set_source_files_properties(${APP_SOURCES} ${DRIVER_SOURCES} PROPERTIES COMPILE_OPTIONS
-    "-Os;-Werror=implicit-function-declaration;-Werror=return-type;-Werror=incompatible-pointer-types;-Werror=int-conversion;-Wno-double-promotion")
-# The harness and the shared channel code are built for size in every build type: the image must leave room for the app.
+# -fsingle-precision-constant: in app code a constant like 0.5 is a float, not a double (the CPU has no double
+# hardware, a double calculation is slow software math in the firmware). Drivers are written with float constants.
+set(APP_FLAGS "-Os;-Werror=implicit-function-declaration;-Werror=return-type;-Werror=incompatible-pointer-types;-Werror=int-conversion")
+set_source_files_properties(${APP_SOURCES} PROPERTIES COMPILE_OPTIONS "${APP_FLAGS};-fsingle-precision-constant")
+# Drivers, the harness and the shared channel code are checked for an accidental double: -Wdouble-promotion.
+# (Not for the app: beginners would get warnings about the way C passes a float to node_log().) The harness and the
+# shared channel code are built for size in every build type: the image must leave room for the app.
+set_source_files_properties(${DRIVER_SOURCES} PROPERTIES COMPILE_OPTIONS "${APP_FLAGS};-Wdouble-promotion")
 set_source_files_properties(
     harness/Src/node_common.c harness/Src/node_sched.c harness/Src/node_board.c harness/Src/node_pins.c harness/Src/node_pwm.c
-    harness/Src/node_bus.c harness/Src/node_fault.c common/Src/can_channels.c PROPERTIES COMPILE_OPTIONS "-Os")
+    harness/Src/node_bus.c harness/Src/node_fault.c harness/Src/node_float.c common/Src/can_channels.c PROPERTIES COMPILE_OPTIONS "-Os;-Wdouble-promotion")

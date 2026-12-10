@@ -17,8 +17,8 @@ bool sim_spi(enum node_pin cs, const uint8_t *tx, uint8_t *rx, size_t len)
         return false;
     }
     bool open_wire = now_ms >= 3000U && now_ms < 4000U;
-    uint32_t probe = (uint32_t)lround((-20.0 + 20.0 * now_ms / 1000.0) / 0.25) & 0x3FFFU;
-    uint32_t chip = (uint32_t)lround(-3.5 / 0.0625) & 0xFFFU;
+    uint32_t probe = (uint32_t)lroundf((-20.0f + 20.0f * (float)now_ms / 1000.0f) / 0.25f) & 0x3FFFU;
+    uint32_t chip = (uint32_t)lroundf(-3.5f / 0.0625f) & 0xFFFU;
     uint32_t word = (probe << 18) | (open_wire ? (1UL << 16) : 0U) | (chip << 4) | (open_wire ? 1U : 0U);
 
     for (size_t i = 0; i < len && i < 4U; i++) {

@@ -151,7 +151,9 @@ and `0x700..0x70F`, see below. All frames are DLC 8, little endian.
 | `0x400..0x5FF` | App channel DATA | `0x400 \| channel << 4 \| node`, channel 0..31. The fields of the channel packed one after the other in the order they were registered, at most 8 bytes, unused bytes 0. At most one frame per channel per 10 ms |
 | `0x700..0x70F` | App channel DESC | `0x700 \| node`. The description of a channel (name, fields with names, units, types, scales) in pieces of 5 bytes, repeated for ever, lowest priority on the bus |
 
-An app registers a channel with `node_channel()` and sends values with `node_send()`. The vehicle ECU learns the
+An app registers a channel with `node_channel()` and sends values with `node_send()` (floats, physical units) or
+`node_send_raw()` (exact integers, no scale; `node_get()` and `node_get_raw()` read them). The API has no `double`: the
+CPU has single precision hardware only, and `./node check` fails when double math gets into an app's firmware. The vehicle ECU learns the
 description from the DESC frames, so a new sensor needs no change there: it shows in the dashboard's Sensors view and is
 recorded on the SD card. The node sends DESC frames only when no data is due (two quick rounds of one piece every 20 ms
 after each registration, then one piece every 100 ms), so they never delay data. The heartbeat has `CAN_CAP_USER` set

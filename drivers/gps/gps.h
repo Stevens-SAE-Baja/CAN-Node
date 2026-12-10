@@ -30,7 +30,7 @@
  *     struct gps_data g;
  *     gps_poll();
  *     if (gps_read(&g)) {
- *         node_log("%.5f %.5f, %.1f m/s", g.lat_deg, g.lon_deg, (double)g.speed_mps);
+ *         node_log("%.5f %.5f, %.1f m/s", (double)g.lat_deg, (double)g.lon_deg, (double)g.speed_mps);
  *     }
  * }
  * @endcode
@@ -97,16 +97,19 @@ struct gps_fix_snapshot {
 /**
  * A fix in friendly units, filled by gps_read().
  *
+ * Everything is a float, so the position has about 0.5 m resolution (7 digits). The exact position is in the raw
+ * struct of gps_get_snapshot() (`lat_e7`, `lon_e7`: whole 1e-7 degrees, 1 cm); send it with node_send_raw().
+ *
  * @code
  * struct gps_data g;
  * if (gps_read(&g) && g.satellites >= 4) {
- *     node_log("speed %.1f km/h", (double)g.speed_mps * 3.6);
+ *     node_log("speed %.1f km/h", (double)(g.speed_mps * 3.6f));
  * }
  * @endcode
  */
 struct gps_data {
-    double   lat_deg;           /**< Latitude in degrees, negative = south. */
-    double   lon_deg;           /**< Longitude in degrees, negative = west. */
+    float    lat_deg;           /**< Latitude in degrees, negative = south. A float: about 0.5 m resolution. */
+    float    lon_deg;           /**< Longitude in degrees, negative = west. A float: about 0.5 m resolution. */
     float    altitude_m;        /**< Altitude above mean sea level, m. */
     float    speed_mps;         /**< Speed over ground, m/s. */
     float    course_deg;        /**< Course over ground, 0..360, true north. */

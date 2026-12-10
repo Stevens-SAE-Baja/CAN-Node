@@ -50,7 +50,7 @@
  * static const struct node_field fields[] = { { "speed", "km/h", NODE_I16, 0.01f } };
  *
  * void user_setup(void) { node_channel(0, "wheel", fields, 1); }
- * void user_loop(void)  { node_send(0, 12.5); }
+ * void user_loop(void)  { node_send(0, 12.5f); }
  * @endcode
  * @{
  */
@@ -150,7 +150,7 @@ void user_loop(void);
  * void user_on_can(const struct node_can_msg *msg)
  * {
  *     if (msg->from_node == 1 && msg->channel == 0) {
- *         other_speed = (float)node_get(wheel, 1, msg->data, 0);
+ *         other_speed = node_get(wheel, 1, msg->data, 0);
  *     }
  * }
  * @endcode
@@ -187,7 +187,7 @@ void user_on_can(const struct node_can_msg *msg);
  * void user_on_command(const struct node_command *cmd)
  * {
  *     if (cmd->channel == 0) {
- *         speed = (float)node_get(motor_cmd, 1, cmd->data, 0);
+ *         speed = node_get(motor_cmd, 1, cmd->data, 0);
  *     }
  * }
  *
@@ -265,9 +265,13 @@ void node_sleep_ms(uint32_t ms);
  *
  * Like printf, but a smaller set. Supported conversions, exactly:
  * - `%d` `%i` (int), `%u` (unsigned), `%x` `%X` (unsigned, hex), `%c` (char), `%s` (string, NULL prints "(null)"),
- *   `%f` (float or double, 6 digits unless you give a precision; at most 9), `%%`.
+ *   `%f` (a float, 6 digits unless you give a precision; at most 9), `%%`.
  * - A width (`%5d`), a precision (`%.2f`, `%.3s`), the flags `0` and `-`, and the modifier `l` (`%ld`, `%lu`, `%lx`
  *   for long).
+ *
+ * `%f` works in single precision, like every number on this node: about 7 significant digits, so `%.2f` of 1234567.0f
+ * shows 1234567.00 and the digits after the 7th are noise. C passes a float to "..." as a double; the node converts it
+ * back to a float at once. There is no double math anywhere (see "float, not double" in GUIDE.md).
  *
  * Not supported: `%lld` `%llu` (no 64 bit numbers), `%e` `%g`, `%p`, `%z`, `%h`, and the flags `+`, space and `#`.
  * An unsupported conversion is printed as the text you wrote, and the argument is not used up.
@@ -285,7 +289,7 @@ void node_sleep_ms(uint32_t ms);
  * @code
  * uint32_t t = node_millis();
  * float volts = 3.3f;
- * node_log("t=%u ms, %.2f V, id 0x%02x", (unsigned)t, volts, (unsigned)node_id());
+ * node_log("t=%u ms, %.2f V, id 0x%02x", (unsigned)t, (double)volts, (unsigned)node_id());
  * @endcode
  */
 void node_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -343,7 +347,7 @@ void node_led_auto(void);
  * };
  *
  * void user_setup(void) { node_channel(0, "wheel", fields, 2); }
- * void user_loop(void)  { node_send(0, 12.5, 340); }
+ * void user_loop(void)  { node_send(0, 12.5f, 340); }
  * @endcode
  * @{
  */
@@ -364,7 +368,8 @@ enum node_type {
  *
  * You send the physical value; the wire carries round(value / scale) in the integer types. scale 0 means 1.
  * Example: `{ "speed", "km/h", NODE_I16, 0.01f }` sends -327.68 .. 327.67 km/h in 2 bytes with a resolution of
- * 0.01 km/h. A receiver that has the same table gets the physical value back with node_get().
+ * 0.01 km/h. A receiver that has the same table gets the physical value back with node_get() (a float) or
+ * the exact integer with node_get_raw().
  * Make the table `static const` (see node_channel()).
  *
  * @code
@@ -437,7 +442,9 @@ bool node_channel(uint32_t channel, const char *name, const struct node_field *f
  * Send one value per field of a channel: `node_send(channel, value, value, ...)`.
  *
  * It is a macro that calls node_send_values(): you give one number for each field of the channel, in the order of
- * the table. Any number type works (int, float, double, uint32_t): all arguments are converted to `double`.
+ * the table. Any number type works (int, float, uint32_t): all arguments are converted to `float`. Write float
+ * literals (`0.5f`, not `0.5`): a plain `0.5` is a double in C. A constant is converted by the compiler at no cost,
+ * but a double variable or a double calculation pulls slow software math into the firmware.
  * The count of values must match the count of fields in the table you registered. For each field the value is
  * divided by the field's scale, then:
  * - integer types: rounded to the nearest whole number (halves away from zero) and limited to the range of the type
@@ -446,6 +453,10 @@ bool node_channel(uint32_t channel, const char *name, const struct node_field *f
  *   to the largest float.
  * Check the range of the types: a NODE_I16 with scale 0.01 stops at +-327.67.
  *
+ * A float has 24 bits of precision (about 7 digits). Whole numbers above 16777216 (2^24) are not exact in a float,
+ * so a NODE_I32 or NODE_U32 field that must be exact (a latitude in 1e-7 degrees, milliseconds of a day) is sent with
+ * node_send_raw() instead.
+ *
  * It returns at once and never waits for the bus. true means the value was accepted for sending, not that it is on
  * the bus yet: the base firmware sends it within about a millisecond, but at most one frame per channel every
  * NODE_CAN_MIN_GAP_MS (10 ms). If you send the same channel faster, only the newest value goes out and the older ones
@@ -453,7 +464,7 @@ bool node_channel(uint32_t channel, const char *name, const struct node_field *f
  * Call it from any thread.
  *
  * @param channel  Channel number, 0..31, registered with node_channel().
- * @param ...      One value per field, in table order. Any number type, converted to double.
+ * @param ...      One value per field, in table order. Any number type, converted to float.
  * @return true if the value was accepted for sending; false if it was refused: the channel is not 0..31, not
  *         registered yet (call node_channel() in user_setup() first), or the number of values is not the number of
  *         fields. The reason is in the log, at most once per second per channel.
@@ -465,11 +476,11 @@ bool node_channel(uint32_t channel, const char *name, const struct node_field *f
  *     node_send(0, speed, pulses);       // channel "wheel": speed, pulses
  * }
  * @endcode
- * @see node_channel, node_send_values
+ * @see node_channel, node_send_values, node_send_raw
  */
 #define node_send(channel, ...) \
-    node_send_values((channel), (const double[]){ __VA_ARGS__ }, \
-                     sizeof((const double[]){ __VA_ARGS__ }) / sizeof(double))
+    node_send_values((channel), (const float[]){ __VA_ARGS__ }, \
+                     sizeof((const float[]){ __VA_ARGS__ }) / sizeof(float))
 
 /**
  * The function behind node_send(): send an array of values.
@@ -483,12 +494,68 @@ bool node_channel(uint32_t channel, const char *name, const struct node_field *f
  * @return true if the value was accepted for sending; false if refused (bad channel, channel not registered, count
  *         does not match, `values` is NULL). See the log.
  * @code
- * double v[2] = { 12.5, 340.0 };
+ * float v[2] = { 12.5f, 340.0f };
  * node_send_values(0, v, 2);
  * @endcode
  * @see node_send
  */
-bool node_send_values(uint32_t channel, const double *values, size_t count);
+bool node_send_values(uint32_t channel, const float *values, size_t count);
+
+/**
+ * Send the raw field values of a channel, exact: `node_send_raw(channel, raw, raw, ...)`.
+ *
+ * Like node_send(), but the numbers are the integers that go on the wire: the scale is NOT applied. Use it when the
+ * value is an integer already (a counter, a position in 1e-7 degrees, milliseconds of a day, an ADC count) and it must
+ * arrive exactly. All arguments are converted to `int64_t`, which holds every integer field type, so a NODE_I32 up to
+ * +-2147483647 and a NODE_U32 up to 4294967295 are both exact, with no casting tricks (an `int32_t` array would need
+ * a cast for the large NODE_U32 numbers). Pass whole numbers: a float argument is truncated.
+ *
+ * A raw value outside the range of the field's type is limited to the range (a NODE_U8 gets 0 .. 255). For a NODE_F32
+ * field the integer is converted to a float (not exact above 16777216): send floats with node_send() instead.
+ * The count of values, the rate limit and the return value are the same as for node_send().
+ *
+ * @param channel  Channel number, 0..31, registered with node_channel().
+ * @param ...      One raw value per field, in table order. Any integer type.
+ * @return true if the value was accepted for sending; false if it was refused (see node_send()).
+ * @code
+ * static const struct node_field pos[] = {
+ *     { "lat", "deg", NODE_I32, 1e-7f },         // the wire carries 1e-7 degrees
+ *     { "lon", "deg", NODE_I32, 1e-7f },
+ * };
+ *
+ * void user_setup(void) { node_channel(3, "pos", pos, 2); }
+ *
+ * void user_loop(void)
+ * {
+ *     int32_t lat_e7 = 473456789;                // 47.3456789 degrees, exact
+ *     int32_t lon_e7 = -1223456789;
+ *     node_send_raw(3, lat_e7, lon_e7);
+ * }
+ * @endcode
+ * @see node_send, node_send_raw_values, node_get_raw
+ */
+#define node_send_raw(channel, ...) \
+    node_send_raw_values((channel), (const int64_t[]){ __VA_ARGS__ }, \
+                         sizeof((const int64_t[]){ __VA_ARGS__ }) / sizeof(int64_t))
+
+/**
+ * The function behind node_send_raw(): send an array of raw values.
+ *
+ * The array is `int64_t` so that the whole range of NODE_I32 and NODE_U32 is exact without a cast. Limits and the
+ * return value are the same as for node_send_raw().
+ *
+ * @param channel  Channel number, 0..31, registered with node_channel().
+ * @param raw      One raw value per field, in table order.
+ * @param count    Number of values in the array. It must equal the number of fields of the channel.
+ * @return true if the value was accepted for sending; false if refused (bad channel, channel not registered, count
+ *         does not match, `raw` is NULL). See the log.
+ * @code
+ * int64_t v[2] = { 4000000000, 7 };
+ * node_send_raw_values(0, v, 2);
+ * @endcode
+ * @see node_send_raw
+ */
+bool node_send_raw_values(uint32_t channel, const int64_t *raw, size_t count);
 
 /** @} */
 
@@ -507,7 +574,7 @@ bool node_send_values(uint32_t channel, const double *values, size_t count);
  * void user_setup(void) { node_can_listen(1, 0); }       // node 1, channel 0
  * void user_on_can(const struct node_can_msg *msg)
  * {
- *     node_log("speed %.1f", node_get(wheel, 1, msg->data, 0));
+ *     node_log("speed %.1f", (double)node_get(wheel, 1, msg->data, 0));
  * }
  * @endcode
  * @{
@@ -566,12 +633,15 @@ bool node_can_listen(uint32_t from_node, uint32_t channel);
 uint32_t node_command_age_ms(uint32_t channel);
 
 /**
- * Get value number `index` of a message in physical units (raw * scale).
+ * Get value number `index` of a message in physical units (raw * scale), as a float.
  *
  * `fields` is the table the sender registered with: put it in a header that both apps include, then both sides
  * always agree. It does not check that the sender really used this table. A bad index, a NULL, or a table that is
  * not valid (a bad type, more than 8 bytes) gives 0, and the log says why (at most once per second). It never
  * blocks.
+ *
+ * A float is exact for whole numbers up to 16777216 (2^24). For a 32 bit integer that must be exact, use
+ * node_get_raw().
  *
  * @param fields  The table of the sender's channel.
  * @param count   Number of fields in the table, 1..8.
@@ -582,14 +652,39 @@ uint32_t node_command_age_ms(uint32_t channel);
  * void user_on_can(const struct node_can_msg *msg)
  * {
  *     static const struct node_field f[] = { { "speed", "km/h", NODE_I16, 0.01f }, { "pulses", "Hz", NODE_U16, 0 } };
- *     double speed = node_get(f, 2, msg->data, 0);
- *     double pulses = node_get(f, 2, msg->data, 1);
- *     node_log("%.2f km/h, %.0f Hz", speed, pulses);
+ *     float speed = node_get(f, 2, msg->data, 0);
+ *     float pulses = node_get(f, 2, msg->data, 1);
+ *     node_log("%.2f km/h, %.0f Hz", (double)speed, (double)pulses);
  * }
  * @endcode
- * @see node_get_f32, user_on_can
+ * @see node_get_raw, node_get_f32, user_on_can
  */
-double node_get(const struct node_field *fields, size_t count, const uint8_t data[8], size_t index);
+float node_get(const struct node_field *fields, size_t count, const uint8_t data[8], size_t index);
+
+/**
+ * Get value number `index` of a message as the raw integer on the wire: no scale, exact.
+ *
+ * It reads the same table and the same bytes as node_get(), but gives the integer the sender put on the bus
+ * (what node_send_raw() sends). It is exact for every integer type, NODE_I32 and NODE_U32 included. For a NODE_F32
+ * field it gives the float truncated toward zero (NaN gives 0): read float fields with node_get(). A bad index, a
+ * NULL or a table that is not valid gives 0, and the log says why (at most once per second). It never blocks.
+ *
+ * @param fields  The table of the sender's channel.
+ * @param count   Number of fields in the table, 1..8.
+ * @param data    The `data` of the message (8 bytes).
+ * @param index   Which value, 0 .. count - 1, in table order.
+ * @return The raw integer; 0 if the arguments are wrong.
+ * @code
+ * void user_on_can(const struct node_can_msg *msg)
+ * {
+ *     static const struct node_field pos[] = { { "lat", "deg", NODE_I32, 1e-7f }, { "lon", "deg", NODE_I32, 1e-7f } };
+ *     int64_t lat_e7 = node_get_raw(pos, 2, msg->data, 0);
+ *     node_log("lat %d e-7 degrees", (int)lat_e7);
+ * }
+ * @endcode
+ * @see node_get, node_send_raw
+ */
+int64_t node_get_raw(const struct node_field *fields, size_t count, const uint8_t data[8], size_t index);
 
 /**
  * Raw access without a table: float number `index` of the data.
@@ -607,7 +702,7 @@ double node_get(const struct node_field *fields, size_t count, const uint8_t dat
  *     node_log("temp %.1f", temp);
  * }
  * @endcode
- * @see node_get
+ * @see node_get, node_get_raw
  */
 float   node_get_f32(const uint8_t data[8], uint32_t index);
 

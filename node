@@ -190,24 +190,36 @@ def build_sim(app, cfg, defines=(), tag=""):
     out_dir = BUILD / "sim"
     out_dir.mkdir(parents=True, exist_ok=True)
     exe = out_dir / (app.replace("/", "_") + tag)
-    sources = sorted((APPS / app).glob("*.c"))
+    app_sources = sorted((APPS / app).glob("*.c"))
+    sources = []
     for d in cfg["APP_DRIVERS"]:        # the driver code and the model of its chip
         sources += sorted((DRIVERS / d).glob("*.c"))
-    cmd = ["gcc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-fsanitize=address,undefined", "-pthread",
-           "-Werror=implicit-function-declaration", "-Werror=return-type",
-           "-Werror=incompatible-pointer-types", "-Werror=int-conversion",
-           *[f"-D{d}" for d in defines], f'-DAPP_NAME="{app}"', f"-DCAN_NODE_ID={cfg['APP_NODE_ID']}", f"-DAPP_LOOP_MS={cfg['APP_LOOP_MS']}",
-           f'-DAPP_DRIVERS_TEXT="{" ".join(cfg["APP_DRIVERS"]) or "none"}"',
-           "-I", HARNESS / "Inc", "-I", ROOT / "common" / "Inc", "-I", HARNESS / "sim", "-I", APPS / app,
-           *[c for d in cfg["APP_DRIVERS"] for c in ("-I", DRIVERS / d)],
-           *sources, HARNESS / "sim" / "sim.c", *SHARED_SOURCES, "-lm", "-o", exe]
-    r = run(cmd)
+    flags = ["-std=gnu11", "-g", "-Wall", "-Wextra", "-fsanitize=address,undefined", "-pthread",
+             "-Werror=implicit-function-declaration", "-Werror=return-type",
+             "-Werror=incompatible-pointer-types", "-Werror=int-conversion",
+             *[f"-D{d}" for d in defines], f'-DAPP_NAME="{app}"', f"-DCAN_NODE_ID={cfg['APP_NODE_ID']}", f"-DAPP_LOOP_MS={cfg['APP_LOOP_MS']}",
+             f'-DAPP_DRIVERS_TEXT="{" ".join(cfg["APP_DRIVERS"]) or "none"}"',
+             "-I", HARNESS / "Inc", "-I", ROOT / "common" / "Inc", "-I", HARNESS / "sim", "-I", APPS / app,
+             *[c for d in cfg["APP_DRIVERS"] for c in ("-I", DRIVERS / d)]]
+    # The app's own code is built like on the board: a constant like 0.5 is a float (see "float, not double" in GUIDE.md).
+    # Each app file is compiled alone, because the flag must not reach the driver and simulator code.
+    objects, output = [], ""
+    for src in app_sources:
+        obj = out_dir / (app.replace("/", "_") + tag + "_" + src.stem + ".o")
+        r = run(["gcc", *flags, "-fsingle-precision-constant", "-c", src, "-o", obj])
+        output += r.stdout
+        if r.returncode != 0:
+            break
+        objects.append(obj)
+    if len(objects) == len(app_sources):
+        r = run(["gcc", *flags, *objects, *sources, HARNESS / "sim" / "sim.c", *SHARED_SOURCES, "-lm", "-o", exe])
+        output += r.stdout
     if r.returncode != 0:
-        print(r.stdout, file=sys.stderr, end="")
-        if "libasan" in r.stdout or "libubsan" in r.stdout:
+        print(output, file=sys.stderr, end="")
+        if "libasan" in output or "libubsan" in output:
             die("the sanitizer libraries are missing. Install them with: sudo apt install libasan8 libubsan1")
         die(f"{app} does not compile (messages above)")
-    return exe, r.stdout
+    return exe, output
 
 
 def cmd_sim(args):
@@ -251,6 +263,26 @@ def sizes(build_dir):
 def size_text(flash, ram):
     return (f"flash {flash / 1024:.1f} KB of {FLASH_KB} KB ({100 * flash / (FLASH_KB * 1024):.0f} %), "
             f"RAM {ram / 1024:.1f} KB of {RAM_KB} KB ({100 * ram / (RAM_KB * 1024):.0f} %)")
+
+
+# Double arithmetic in the image: the CPU has single precision hardware only, so each of these is slow software (and
+# flash). __aeabi_d2f and __aeabi_f2d (a conversion, used by node_log) are allowed.
+DOUBLE_ROUTINES = re.compile(
+    r"^__aeabi_(dadd|dsub|drsub|dmul|ddiv|dneg|dcmp\w+|cdcmp\w+|cdrcmp\w+|d2iz|d2uiz|d2lz|d2ulz|i2d|ui2d|l2d|ul2d)$"
+    r"|^__(add|sub|mul|div|neg)df[23]$|^__(eq|ne|lt|le|gt|ge|unord|cmp)df2$|^__fix(uns)?df(si|di)$"
+    r"|^__float(si|di|unsi|undi)df$")
+
+
+def double_routines(elf):
+    """The double arithmetic routines linked into the ELF (names), found with arm-none-eabi-nm."""
+    need("arm-none-eabi-nm")
+    r = run(["arm-none-eabi-nm", elf])
+    found = set()
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[1] in "TtWwVvRr" and DOUBLE_ROUTINES.search(parts[2]):
+            found.add(parts[2])
+    return sorted(found)
 
 
 def do_build(app, extra=()):
@@ -753,8 +785,14 @@ def cmd_check(_args):
         if not ok or re.search(r"warning:|CMake Warning", out):
             fail(f"{app} (board build)", out)
             continue
+        doubles = double_routines(CHECK_BUILD / "can_node.elf")
+        if doubles:
+            fail(f"{app} (double math in the firmware)",
+                 "These double routines are linked in (each is slow software on this CPU): " + ", ".join(doubles) +
+                 "\nUse float: write 0.5f, not 0.5, and no double variables. GUIDE.md, \"float, not double\".")
+            continue
         flash, ram = sizes(CHECK_BUILD)
-        print(f"ok    {app:28} sim ok, board build ok: {size_text(flash, ram)}")
+        print(f"ok    {app:28} sim ok, board build ok, no double math: {size_text(flash, ram)}")
 
     check_telemetry(fail)
     check_imu_100hz(fail)

@@ -38,7 +38,7 @@ static uint32_t last_send_ms;
 void user_on_command(const struct node_command *cmd)
 {
     if (cmd->channel == CMD_CHANNEL) {
-        float s = (float)node_get(speed_cmd, 1, cmd->data, 0);
+        float s = node_get(speed_cmd, 1, cmd->data, 0);
 
         if (!(s > -1.0f)) {             /* also NaN: a damaged command must not start the motor */
             s = (s < -1.0f) ? -1.0f : 0.0f;
@@ -82,6 +82,6 @@ void user_loop(void)
 
     if (node_millis() - last_send_ms >= SEND_PERIOD_MS) {
         last_send_ms += SEND_PERIOD_MS;
-        node_send(MOTOR_CHANNEL, applied, (age > 65535U) ? 65535.0 : (double)age);
+        node_send(MOTOR_CHANNEL, applied, (age > 65535U) ? 65535.0f : (float)age);
     }
 }

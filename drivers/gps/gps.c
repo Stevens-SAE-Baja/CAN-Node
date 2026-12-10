@@ -249,6 +249,13 @@ void gps_get_snapshot(struct gps_fix_snapshot *s)
     s->have_fix_ever = g_gps.have_fix_ever;
 }
 
+/* Degrees from 1e-7 degrees as a float, without double math: whole degrees and the fraction apart, so that only the
+ * final rounding to a float (about 0.5 m) is lost. */
+static float e7_to_deg(int32_t e7)
+{
+    return (float)(e7 / 10000000) + (float)(e7 % 10000000) / 1e7f;
+}
+
 bool gps_read(struct gps_data *out)
 {
     struct gps_fix_snapshot s;
@@ -257,8 +264,8 @@ bool gps_read(struct gps_data *out)
     if (!s.fix_valid || !s.have_fix_ever || (uint32_t)(node_millis() - s.last_fix_ms) >= 3000U) {
         return false;
     }
-    out->lat_deg = (double)s.lat_e7 / 1e7;
-    out->lon_deg = (double)s.lon_e7 / 1e7;
+    out->lat_deg = e7_to_deg(s.lat_e7);
+    out->lon_deg = e7_to_deg(s.lon_e7);
     out->altitude_m = (float)s.alt_cm / 100.0f;
     out->speed_mps = (float)s.speed_mmps / 1000.0f;
     out->course_deg = (float)s.course_x100 / 100.0f;

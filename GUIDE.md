@@ -463,6 +463,7 @@ Other `.c` files in your app folder are built too. `sim_inputs.c` is only for th
 | `attachInterrupt()` | `node_counter_begin(pin, min_gap_us)`, `node_counter_hz(pin)`, `node_counter_read(pin)` | For counting pulses. For anything else: read the pin in `user_loop()`, or wait for it with `node_pin_wait()` in a background task. You cannot run your own code in an interrupt. |
 | `LED_BUILTIN` | `node_led(true)` | The status LED D2, not a pin number. `node_led_auto()` gives it back to the base. |
 | `String`, `malloc`, `new` | none | Use `static` arrays and `char` buffers. |
+| `float x = 0.5;`, `double` | `float x = 0.5f;` | Write every number with a decimal point with an `f`. See [Float, not double](#float-not-double). |
 
 The real differences. `user_loop()` has a fixed period and the node does other work in between, so never wait in it: keep
 time with `node_millis()` and come back next time (see the [Tutorial](#tutorial-your-first-sensor-node)). All pins are 3.3 V only, and J4 pin 1 is the raw
@@ -470,6 +471,25 @@ time with `node_millis()` and come back next time (see the [Tutorial](#tutorial-
 functions, no `Serial.print(x)` that guesses the type. There is no `Serial` to a PC at all; the output of `node_log()`
 goes to a buffer that `./node log` reads through the debug probe. And your data leaves the node as CAN channels, not as
 text.
+
+## Float, not double
+
+The CPU of the node has hardware for `float` (32 bit) and none for `double` (64 bit). Every `double` calculation is done
+by slow software and costs flash: about 7.5 KB of the 64 KB you may use. So the whole API uses `float`. A float has
+about 7 significant digits, which is plenty for a sensor.
+
+The trap is the plain number. In C, `0.5` is a `double` and `0.5f` is a `float`. `speed * 0.5` is a double calculation,
+`speed * 0.5f` is a float one. So write `0.5f`, `0.01f`, `3.6f`, `1e-7f`, always with the `f`, and use `float` for your
+variables, never `double`.
+
+- Your app is compiled with `-fsingle-precision-constant`: a plain `0.5` in app code is turned into a float for you.
+  The simulator builds your app the same way. Do not count on it: it does not change a variable you declared `double`.
+- `./node check` looks into the finished firmware of every app and fails when it finds a double routine (`__aeabi_dadd`,
+  `__aeabi_dmul`, ...). It says so when you pulled one in by mistake. Converting a float to a double for `node_log()` is
+  allowed.
+- `node_log("%f")` takes a float: C passes it as a double, the node turns it back. Cast with `(double)x` if the compiler
+  warns. Precision is about 7 digits.
+- For whole numbers that must be exact, use the raw calls: `node_send_raw()` and `node_get_raw()` ([Channels](#channels-getting-your-data-to-the-vehicle)).
 
 ## Recipes
 
@@ -486,8 +506,9 @@ text.
 
 `telemetry_node` is the real app of the vehicle's GPS and IMU node. It starts the two drivers, decides what is due
 (GPS channels per new position, IMU samples at `TELEMETRY_IMU_RATE_HZ`, status once a second) and sends ten ordinary
-channels with `node_send()`, named as `common/Inc/std_channels.h` says (see [Well-known channels](#well-known-channels) below). It also shows
-the GPS fix on the LED. What it sends is set in its `config.h`; a part that is switched off registers no channels.
+channels, named as `common/Inc/std_channels.h` says (see [Well-known channels](#well-known-channels) below). It also shows
+the GPS fix on the LED. The driver values are integers in the units of its field tables, so it sends them as they are with
+`node_send_raw()`: exact, and with no float conversion. What it sends is set in its `config.h`; a part that is switched off registers no channels.
 `./node sim telemetry_node` prints every frame with its values.
 
 Run any of them: `./node sim examples/03_wheel_speed`. Each one with a sensor has a `sim_inputs.c` that fakes it.
@@ -533,7 +554,8 @@ void user_loop(void)
 }
 ```
 
-`node_send` takes any number type and does the rounding for you. Send when you have a new value; each channel goes out at
+`node_send` takes any number type, turns it into a float, divides by the scale and does the rounding for you. Write float
+numbers with an `f` (`87.25f`, see [Float, not double](#float-not-double)). Send when you have a new value; each channel goes out at
 most once every 10 ms, and if you send faster only the newest value goes out. In the simulator the registration shows
 once, then every frame decoded:
 
@@ -547,8 +569,8 @@ once, then every frame decoded:
 | Type | Bytes | Range of the raw value | Use it for |
 |---|---|---|---|
 | `NODE_F32` | 4 | about -3.4e38 .. 3.4e38, 7 digits | any measurement, when you do not need to save bytes |
-| `NODE_I32` | 4 | -2 147 483 648 .. 2 147 483 647 | big signed numbers: positions, encoder counts |
-| `NODE_U32` | 4 | 0 .. 4 294 967 295 | counters, time stamps |
+| `NODE_I32` | 4 | -2 147 483 648 .. 2 147 483 647 | big signed numbers: positions, encoder counts (send with `node_send_raw`) |
+| `NODE_U32` | 4 | 0 .. 4 294 967 295 | counters, time stamps (send with `node_send_raw`) |
 | `NODE_I16` | 2 | -32 768 .. 32 767 | a measurement with a scale (see below) |
 | `NODE_U16` | 2 | 0 .. 65 535 | a positive measurement with a scale, counts |
 | `NODE_I8` | 1 | -128 .. 127 | small signed numbers |
@@ -565,6 +587,32 @@ when the range is wide or unknown, and an integer type with scale 0 for counts a
 8 bytes, the node refuses the channel and the log lists the sizes: use a smaller type with a scale, or split it into two
 channels.
 
+### Exact whole numbers: node_send_raw
+
+A float holds whole numbers exactly only up to 16 777 216 (2^24). A latitude in 1e-7 degrees (up to 900 000 000) or the
+milliseconds of a day (up to 86 400 000) do not fit, and `node_send` would round them. For these, send the raw integers
+yourself with `node_send_raw`. The scale is not applied, the value goes on the wire as it is:
+
+```c
+static const struct node_field pos_fields[] = {
+    { "lat", "deg", NODE_I32, 1e-7f },          /* the wire carries 1e-7 degrees; the scale tells the receiver */
+    { "lon", "deg", NODE_I32, 1e-7f },
+};
+
+void user_loop(void)
+{
+    int32_t lat_e7 = 473456789;                 /* 47.3456789 degrees, exactly */
+    int32_t lon_e7 = -1223456789;
+
+    node_send_raw(1, lat_e7, lon_e7);           /* one raw integer per row, no scale */
+}
+```
+
+The values are `int64_t` inside, so every `NODE_I32` and `NODE_U32` number is exact, with no cast. A value outside the range
+of the type is limited, like in `node_send`. Use it for any field that is an integer already: counters, ADC counts, a
+driver's integer units. Do not use it on a `NODE_F32` field (the integer is converted to a float): send floats with
+`node_send`. The receiver reads a field with `node_get_raw` (exact integer) or `node_get` (the float value).
+
 ### Rules
 
 All of them are checked. A mistake gives `false` and one line in the log that says what to change (`./node sim` shows
@@ -578,7 +626,7 @@ the same line). The lines are in [Log messages](#log-messages).
   A table or a name on the stack is refused.
 - Register in `user_setup()` (later is allowed). Calling `node_channel()` again for the same channel with the same content
   is fine, with different content it is refused. Send only after registering.
-- `node_send` needs exactly one value per field.
+- `node_send` and `node_send_raw` need exactly one value per field.
 - A node that has registered a channel says so in its heartbeat (`CAN_CAP_USER`).
 - If you change what a channel means, give it another name. When a node starts with new firmware, the vehicle forgets
   what it learned from the old one.
@@ -618,7 +666,9 @@ void user_on_can(const struct node_can_msg *msg)    /* msg->from_node, msg->chan
 }
 ```
 
-`node_get(fields, count, data, index)` reads value number `index` with the same table the sender used. So put the table
+`node_get(fields, count, data, index)` reads value number `index` with the same table the sender used and gives a
+`float`. `node_get_raw` gives the integer on the wire, exact (use it for a `NODE_I32` or `NODE_U32` that a float cannot
+hold). So put the table
 (and the channel number) in a header that both apps include: then the two can never disagree. `examples/03_wheel_speed`
 and `examples/05_two_nodes` do this with `wheel_channel.h`. `node_get_f32`, `node_get_i32` and `node_get_i16` read the
 raw bytes without a table. You cannot listen to your own node id, and messages you did not ask for are never delivered.
@@ -641,7 +691,7 @@ static float commanded;
 void user_on_command(const struct node_command *cmd)    /* cmd->channel 0..15, cmd->data 8 bytes */
 {
     if (cmd->channel == 0) {
-        commanded = (float)node_get(motor_cmd, 1, cmd->data, 0);
+        commanded = node_get(motor_cmd, 1, cmd->data, 0);
     }
 }
 ```
@@ -821,7 +871,7 @@ void user_loop(void)
     struct bno086_data imu;
 
     gps_poll();                            /* the GPS driver works inside your loop: call it every time */
-    if (gps_read(&g)) { /* g.lat_deg, g.lon_deg, g.speed_mps ... */ }
+    if (gps_read(&g)) { /* g.lat_deg, g.lon_deg (floats, about 0.5 m), g.speed_mps ... */ }
     if (bno086_read(&imu)) { /* imu.accel[3], imu.linear_accel[3], imu.gyro[3] */ }
 }
 ```
@@ -920,7 +970,7 @@ void user_loop(void)
 
 void user_on_can(const struct node_can_msg *msg)
 {
-    float speed = (float)node_get(wheel_fields, 1, msg->data, 0);
+    float speed = node_get(wheel_fields, 1, msg->data, 0);
 
     node_led(speed > 10.0f);                        /* LED on above 10 km/h */
     node_log("wheel speed %.1f km/h", (double)speed);
@@ -1108,10 +1158,10 @@ reason is in the log.
 |---|---|
 | Your functions | `user_setup`, `user_loop`, `user_on_can`, `user_on_command` |
 | Time | `node_millis`, `node_sleep_ms` |
-| Log | `node_log` (like printf: `%d %u %x %c %s %f`, width, precision) |
+| Log | `node_log` (like printf: `%d %u %x %c %s %f`, width, precision; `%f` is a float, 7 digits) |
 | LED | `node_led`, `node_led_auto` |
-| CAN send | `node_channel`, `node_send` (`node_send_values`), `struct node_field`, `enum node_type` |
-| CAN receive | `node_can_listen`, `node_get`, `node_get_f32`, `node_get_i32`, `node_get_i16`, `node_id`, `struct node_command`, `node_command_age_ms` |
+| CAN send | `node_channel`, `node_send` (`node_send_values`), `node_send_raw` (`node_send_raw_values`), `struct node_field`, `enum node_type` |
+| CAN receive | `node_can_listen`, `node_get`, `node_get_raw`, `node_get_f32`, `node_get_i32`, `node_get_i16`, `node_id`, `struct node_command`, `node_command_age_ms` |
 | Pins | `node_pin_mode`, `node_pin_write`, `node_pin_read`, `node_pin_wait` |
 | Pulse counter | `node_counter_begin`, `node_counter_read`, `node_counter_hz` |
 | PWM (header J4) | `node_pwm_begin`, `node_pwm_write` |
@@ -1141,7 +1191,7 @@ prints what you use. Roughly:
 - The UART buffer: 512 bytes.
 - Channels: about 1.4 KB of RAM for 32 of them (12 bytes to register one, 16 for its latest value, descriptions are
   made on the fly and never stored). Flash: about 5 KB more in an app that uses channels
-  (floating point and the checks). The harness is built for size (`-Os`) in every build type.
+  (single precision floating point and the checks; no double math, see [Float, not double](#float-not-double)). The harness is built for size (`-Os`) in every build type.
 - The two ready drivers with their tasks and buffers add about 5 KB of RAM and 18 KB of flash.
 
 A stack overflow resets the node and the log says so, with the name of the thread or task. Make big local arrays
@@ -1211,7 +1261,7 @@ reason is the line just before your own message.
 | `node_channel 0: ` followed by a reason | The shared check in `can_channels.c` refused it after the checks above passed. This should not happen. | Tell the firmware lead. |
 | `node_send: channel 40 does not exist, use 0 to 31` | The channel number is above 31. | Use 0 to 31. |
 | `node_send(3): channel 3 is not registered. Call node_channel(3, ...) in user_setup() first` | `node_channel()` did not run or was refused. | Call it in `user_setup()` and read the lines before this one. |
-| `node_send(0): 2 values given but channel 0 (chassis) has 3 fields` | One value per row of the table, no more, no less. | Give exactly one value per field. |
+| `node_send(0): 2 values given but channel 0 (chassis) has 3 fields` | One value per row of the table, no more, no less. `node_send_raw(0): ...` is the same message for `node_send_raw`. | Give exactly one value per field. |
 
 ### Receiving
 
@@ -1220,7 +1270,7 @@ reason is the line just before your own message.
 | `node_can_listen: the node must be 0..15 and the channel 0..31` | A number is out of range. | Node ids are 0 to 15, channels 0 to 31. |
 | `node_can_listen: node 1 is this node: you cannot listen to yourself` | You asked for your own node id. | Use the other node's id. |
 | `node_can_listen: at most 8 channels` | The ninth `node_can_listen()`. | Listen to fewer channels. |
-| `node_get: index 3 is not a field of this table (2 fields)` | The index is beyond the table, or a pointer is NULL. The result is 0. | Use an index below the field count. |
+| `node_get: index 3 is not a field of this table (2 fields)` (also `node_get_raw:`) | The index is beyond the table, or a pointer is NULL. The result is 0. | Use an index below the field count. |
 | `node_get: the field table is not valid (a bad type, or more than 8 bytes)` | The table has a bad type or needs more than 8 bytes. The result is 0. | Pass the same table the sender registered. |
 | `CAN receive queue full: 5 messages lost` | More than 15 messages (16 in the simulator) arrived between two loops. Said at most once a second. | Make `user_loop()` and `user_on_can()` faster, listen to fewer channels. |
 

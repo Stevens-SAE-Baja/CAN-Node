@@ -94,8 +94,20 @@ bool   can_ch_decode(struct can_ch_desc *d, const uint8_t *in, size_t len);
 uint32_t can_ch_pieces(size_t len);
 void     can_ch_make_piece(uint32_t channel, uint32_t k, const uint8_t *enc, size_t len, uint8_t frame[8]);
 
-/* Values <-> DATA frame. Integers are rounded to nearest and limited to their range; NaN becomes 0 in an integer. */
-void   can_ch_pack(const struct can_ch_desc *d, const double *values, uint8_t frame[8]);
-double can_ch_unpack(const struct can_ch_desc *d, const uint8_t frame[8], uint32_t field);
+/*
+ * Values <-> DATA frame, in single precision float (the node's CPU has no double hardware).
+ * can_ch_pack: physical values; each integer field gets round(value / scale) (halves away from zero), limited to the
+ *   range of its type; NaN becomes 0 in an integer. Float values are not exact above 2^24: use the raw functions for
+ *   32 bit integers that must be exact.
+ * can_ch_unpack: the physical value (raw * scale) as a float; NAN for a bad argument.
+ * can_ch_pack_raw: raw field values, no scale, exact for every integer type (int64_t holds all of them); limited to
+ *   the range of the type. A float field gets (float)raw.
+ * can_ch_unpack_raw: the raw integer of a field, exact for every integer type, no scale. A float field gives the
+ *   float truncated toward zero (NaN gives 0). A bad argument gives 0.
+ */
+void    can_ch_pack(const struct can_ch_desc *d, const float *values, uint8_t frame[8]);
+void    can_ch_pack_raw(const struct can_ch_desc *d, const int64_t *raw, uint8_t frame[8]);
+float   can_ch_unpack(const struct can_ch_desc *d, const uint8_t frame[8], uint32_t field);
+int64_t can_ch_unpack_raw(const struct can_ch_desc *d, const uint8_t frame[8], uint32_t field);
 
 #endif /* CAN_CHANNELS_H */
