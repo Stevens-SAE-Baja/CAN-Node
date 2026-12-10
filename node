@@ -89,6 +89,13 @@ def run(cmd, **kw):
     return subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kw)
 
 
+def has_warning(out):
+    """True if the build output has a compiler or CMake warning (make's clock-skew lines on WSL do not count)."""
+    skew = re.compile(r"Clock skew detected|has modification time .* in the future")
+    return bool(re.search(r"warning:|CMake Warning", "\n".join(l for l in out.splitlines() if not skew.search(l))))
+
+
+
 # ---- apps ----
 
 def all_apps():
@@ -304,7 +311,7 @@ def do_build(app, extra=()):
     if not ok:
         print(out, file=sys.stderr, end="")
         die(f"the build of {app} failed (messages above)")
-    if re.search(r"warning:|CMake Warning", out):
+    if has_warning(out):
         print(out, end="")
     flash, ram = sizes(BUILD)
     print(f"built {app}: {size_text(flash, ram)}")
@@ -908,7 +915,7 @@ def cmd_check(_args):
             fail(f"{app} (sim exit code {r.returncode})", r.stdout[-2000:])
             continue
         ok, out = arm_build(app, CHECK_BUILD, ["-DCMAKE_BUILD_TYPE=Release"])
-        if not ok or re.search(r"warning:|CMake Warning", out):
+        if not ok or has_warning(out):
             fail(f"{app} (board build)", out)
             continue
         doubles = double_routines(CHECK_BUILD / "can_node.elf")
