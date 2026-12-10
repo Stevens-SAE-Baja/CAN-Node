@@ -29,6 +29,8 @@ sudo apt install gcc-arm-none-eabi cmake gcc python3
 ./node sim <app> [--seconds N] [--can-log FILE]   # run it on this PC with fake inputs (no board needed)
 ./node build <app>                   # build the firmware for the board
 ./node flash <app> [--no-power]      # build, then program the board through a Black Magic Probe
+./node ota <app> [--node N]          # build, then update a node over the air through the vehicle ECU (needs the signing key)
+./node ota-info <app|node id>        # show what a node runs, over the air
 ./node log [--once]                  # show what the app logged (node_log) through the probe
 ./node docs [--no-open]              # build the searchable docs (guide, every API call, drivers, examples) and open them offline
 ./node check                         # test everything: host tests, sim and board build of every app, no warnings allowed
@@ -173,14 +175,26 @@ banks, boots in trial and confirms itself after 10 s. If the new image does not 
 protocol is in `common/Inc/can_proto.h` ("Over-the-air firmware update") and `Core/Inc/ota.h`.
 
 Only the firmware lead can sign: the private key `keys/ota_signing_key.pem` is not in git, and the ECU accepts only
-images signed with it (do not make a new one with `keygen`). Everybody else flashes with `./node flash`.
+images signed with it (do not make a new one with `keygen`). Ask the firmware lead for a copy and put it at
+`keys/ota_signing_key.pem`, or set `OTA_SIGNING_KEY` to its path. Signing needs `pip install cryptography`
+(or `sudo apt install python3-cryptography`).
 
-In this repo use `tools/ota.py` only to sign a node image and push it. The image is `build/can_node.bin`:
+To update a node, build and push in one step. The node id is the app's `APP_NODE_ID`, the ECU is at 192.168.1.51:
+
+```sh
+./node ota <app> [--node N] [--ip IP] [--key K] [--version V] [--no-build]
+./node ota-info <app|node id> [--ip IP]       # what the node runs now
+```
+
+A node that was updated over the air cannot be flashed over the probe any more (`./node flash` refuses it): use
+`./node ota` again. What `./node ota` runs, for reference: it builds, then signs and pushes `build/can_node.bin`:
 
 ```sh
 python3 tools/ota.py sign build/can_node.bin --key keys/ota_signing_key.pem --target can_node [--version V]
 python3 tools/ota.py push 192.168.1.51 build/can_node.ota --node 3
 ```
+
+(`push` also signs when given the `.bin` with `--key K --target can_node`.)
 
 The ECU side (UDP, trial and rollback, `info`, errors) is described in the ECU repo README. The node image has no
 embedded version: pass `--version` or it uses `git describe`. Image size is 64..65536 B. The node needs the ECU repo's
