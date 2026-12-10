@@ -8,6 +8,10 @@ node: write, simulate, build, flash and watch apps for the CAN node. Start with 
                                        run it on this PC with fake inputs (no board needed)
   ./node build <app>                   build the firmware for the board
   ./node flash <app> [--no-power]      build, then program the board through a Black Magic Probe
+  ./node ota <app> [--node N] [--ip IP] [--key K] [--version V] [--no-build]
+                                       build, then update a node over the air through the vehicle ECU
+  ./node ota-info <app|node id> [--ip IP]
+                                       show what a node runs (version, boot state) over the air
   ./node log [--once]                  show what the app logged (node_log) through the probe
   ./node docs [--no-open]              build the searchable docs (build/docs/index.html, one offline file) and open it
   ./node check                         test everything: sim and board build of every app, the docs, no warnings allowed
@@ -27,6 +31,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -41,6 +46,9 @@ TOOLS = ROOT / "tools"
 SHARED_SOURCES = [HARNESS / "Src" / "node_common.c", HARNESS / "Src" / "node_sched.c",
                   ROOT / "common" / "Src" / "can_channels.c"]
 
+VEHICLE_ECU_IP = "192.168.1.51"         # the vehicle ECU relays the update to the node over CAN
+OTA_KEY_FILE = ROOT / "keys" / "ota_signing_key.pem"
+
 FLASH_KB, RAM_KB = 64, 32               # what an app may use (the other half of flash holds the update)
 SUBMODULES = ["cmsis_core", "cmsis_device_h5", "stm32h5xx_hal_driver", "threadx"]   # the four submodules in .gitmodules
 OPTSR_CUR = 0x40022050                  # FLASH option status register; bit 31 is SWAP_BANK
@@ -54,6 +62,7 @@ INSTALL_HINT = {
     "cmake": ("sudo apt install cmake", "brew install cmake"),
     "gcc": ("sudo apt install gcc", "xcode-select --install"),
 }
+CRYPTO_HINT = "pip install cryptography   (or: sudo apt install python3-cryptography)"
 
 
 def die(message):
@@ -78,6 +87,13 @@ def need_submodules():
 def run(cmd, **kw):
     """Run a command, return the CompletedProcess with stdout and stderr merged into .stdout."""
     return subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kw)
+
+
+def has_warning(out):
+    """True if the build output has a compiler or CMake warning (make's clock-skew lines on WSL do not count)."""
+    skew = re.compile(r"Clock skew detected|has modification time .* in the future")
+    return bool(re.search(r"warning:|CMake Warning", "\n".join(l for l in out.splitlines() if not skew.search(l))))
+
 
 
 # ---- apps ----
@@ -295,7 +311,7 @@ def do_build(app, extra=()):
     if not ok:
         print(out, file=sys.stderr, end="")
         die(f"the build of {app} failed (messages above)")
-    if re.search(r"warning:|CMake Warning", out):
+    if has_warning(out):
         print(out, end="")
     flash, ram = sizes(BUILD)
     print(f"built {app}: {size_text(flash, ram)}")
@@ -400,14 +416,89 @@ def cmd_flash(args):
         g.close()
     if swapped:
         die("not flashing: this board runs from the other flash bank (SWAP_BANK is set), so its last update came "
-            "over the air. Flashing over the probe would corrupt it. Ask the firmware lead to unswap it first "
-            "(they have a script), then run this again.")
+            "over the air. Flashing over the probe would corrupt it. Update it over the air instead: "
+            f"./node ota {args.app}. Or ask the firmware lead to unswap it first (they have a script), then run "
+            "this again.")
     print("flashing ...")
     sys.stdout.flush()
     r = subprocess.run(["cmake", "--build", str(BUILD), "--target", "flash"])
     if r.returncode != 0:
         die("flashing failed (messages above)")
     print(f"flashed {app}. Watch it with: ./node log")
+
+
+# ---- over-the-air update ----
+
+def have_crypto():
+    try:
+        import cryptography  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def need_crypto():
+    if not have_crypto():
+        die(f"signing needs the python cryptography package. Install it with: {CRYPTO_HINT}")
+
+
+def find_signing_key(arg):
+    """--key, else the environment variable OTA_SIGNING_KEY, else keys/ota_signing_key.pem. Dies if there is none."""
+    for value in (arg, os.environ.get("OTA_SIGNING_KEY")):
+        if value:                       # a key that was asked for by name must exist: no quiet fallback
+            if Path(value).is_file():
+                return Path(value)
+            die(f"signing key {value} not found")
+    if OTA_KEY_FILE.is_file():
+        return OTA_KEY_FILE
+    die("no signing key. Images must be signed with the OTA signing key, which only the firmware lead has "
+        "(it is private and not in git). Ask them for a copy and put it at keys/ota_signing_key.pem, or set "
+        "OTA_SIGNING_KEY to its path, or pass --key FILE. Do not make a new one: the boards only accept images "
+        "signed with the key they were built with.")
+
+
+def ota_py(*argv):
+    """Run tools/ota.py with its output on the screen. Returns its exit code."""
+    sys.stdout.flush()
+    try:
+        return subprocess.run([sys.executable, str(TOOLS / "ota.py"), *map(str, argv)]).returncode
+    except KeyboardInterrupt:
+        return 130
+
+
+def node_id_for(arg):
+    """An all-digits argument 0..15 is a node id, anything else an app name whose APP_NODE_ID is used."""
+    if arg.isdigit():
+        if not 0 <= int(arg) <= 15:
+            die("a node id is 0..15")
+        return int(arg)
+    return read_settings(resolve_app(arg))["APP_NODE_ID"]
+
+
+def cmd_ota(args):
+    app = resolve_app(args.app)
+    node = args.node if args.node is not None else read_settings(app)["APP_NODE_ID"]
+    if not 0 <= node <= 15:
+        die("--node must be 0..15")
+    need_crypto()
+    key = find_signing_key(args.key)
+    if args.no_build:
+        if not (BUILD / "can_node.bin").is_file():
+            die("build/can_node.bin is missing. Run ./node build " + args.app + " first, or leave out --no-build.")
+    else:
+        do_build(app)
+    print(f"updating node {node} ({app}) over the air through the vehicle ECU at {args.ip} ...")
+    version = ["--version", args.version] if args.version else []
+    code = ota_py("push", args.ip, BUILD / "can_node.bin", "--key", key, "--target", "can_node",
+                  "--node", node, *version)
+    if code != 0:
+        die("the update failed (messages above)")
+    print(f"updated node {node}. Check it with: ./node ota-info {node}")
+
+
+def cmd_ota_info(args):
+    node = node_id_for(args.target)
+    sys.exit(ota_py("info", args.ip, "--node", node))
 
 
 # ---- log ----
@@ -730,6 +821,48 @@ def cmd_docs(args):
         open_in_browser(path)
 
 
+def check_ota(fail):
+    """Offline: make a throw-away key, sign the board build, check the size; and check the key lookup dies friendly."""
+    import contextlib
+    import io
+    global OTA_KEY_FILE
+    if not have_crypto():
+        print("skip  ota sign (python cryptography not installed)")
+        return
+    binary = CHECK_BUILD / "can_node.bin"
+    if not binary.is_file():
+        fail("ota sign", f"{binary} is missing (the board build did not run)")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        r = run([sys.executable, TOOLS / "ota.py", "keygen", "--key", t / "k.pem", "--pub", t / "p.pem"])
+        if r.returncode == 0:
+            r = run([sys.executable, TOOLS / "ota.py", "sign", binary, "--key", t / "k.pem", "--target", "can_node",
+                     "--version", "check", "-o", t / "x.ota"])
+        want = 144 + binary.stat().st_size
+        got = (t / "x.ota").stat().st_size if (t / "x.ota").is_file() else -1
+        if r.returncode != 0 or got != want:
+            fail("ota sign", r.stdout + f"\nsigned image is {got} bytes, expected {want}")
+        else:
+            print(f"ok    ota sign: {got} bytes (144 + {binary.stat().st_size})")
+    saved, env = OTA_KEY_FILE, os.environ.pop("OTA_SIGNING_KEY", None)
+    OTA_KEY_FILE = ROOT / "keys" / "does_not_exist.pem"
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            find_signing_key(None)
+        fail("ota key lookup", "a missing key did not stop the command")
+    except SystemExit:
+        if "firmware lead" in err.getvalue() and "keygen" not in err.getvalue():
+            print("ok    ota key lookup: a missing key stops with a clear message")
+        else:
+            fail("ota key lookup", err.getvalue())
+    finally:
+        OTA_KEY_FILE = saved
+        if env is not None:
+            os.environ["OTA_SIGNING_KEY"] = env
+
+
 def check_docs(fail):
     docs = docs_module()
     problems, counts = docs.check(ROOT)
@@ -782,7 +915,7 @@ def cmd_check(_args):
             fail(f"{app} (sim exit code {r.returncode})", r.stdout[-2000:])
             continue
         ok, out = arm_build(app, CHECK_BUILD, ["-DCMAKE_BUILD_TYPE=Release"])
-        if not ok or re.search(r"warning:|CMake Warning", out):
+        if not ok or has_warning(out):
             fail(f"{app} (board build)", out)
             continue
         doubles = double_routines(CHECK_BUILD / "can_node.elf")
@@ -796,6 +929,7 @@ def cmd_check(_args):
 
     check_telemetry(fail)
     check_imu_100hz(fail)
+    check_ota(fail)
     check_docs(fail)
 
     if failed:
@@ -828,6 +962,20 @@ def main():
                    help="the board has its own supply: do not power it from the probe")
     p.add_argument("--port", help="probe serial port (default: found automatically)")
     p.set_defaults(func=cmd_flash)
+    p = sub.add_parser("ota", help="build an app and update a node over the air through the vehicle ECU",
+                       description="Signs and sends build/can_node.bin through the vehicle ECU. Needs the OTA signing "
+                                   "key from the firmware lead: keys/ota_signing_key.pem, or OTA_SIGNING_KEY, or --key.")
+    p.add_argument("app")
+    p.add_argument("--node", type=int, help="CAN node id 0..15 (default: APP_NODE_ID of the app)")
+    p.add_argument("--ip", default=VEHICLE_ECU_IP, help=f"vehicle ECU address (default {VEHICLE_ECU_IP})")
+    p.add_argument("--key", metavar="FILE", help="signing key (default: $OTA_SIGNING_KEY, then keys/ota_signing_key.pem)")
+    p.add_argument("--version", help="version text of the image (default: git describe)")
+    p.add_argument("--no-build", action="store_true", help="send the existing build/can_node.bin")
+    p.set_defaults(func=cmd_ota)
+    p = sub.add_parser("ota-info", help="show what a node runs, over the air")
+    p.add_argument("target", metavar="app|node", help="an app name, or a node id 0..15")
+    p.add_argument("--ip", default=VEHICLE_ECU_IP, help=f"vehicle ECU address (default {VEHICLE_ECU_IP})")
+    p.set_defaults(func=cmd_ota_info)
     p = sub.add_parser("log", help="show the app's log from the board through the probe",
                        description="Reads the log ring buffer of the running board every 0.5 s. Each read stops the "
                                    "processor for a few milliseconds (the base firmware does not mind). Ctrl-C quits.")

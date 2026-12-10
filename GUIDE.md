@@ -69,11 +69,19 @@ To flash you also need a Black Magic Probe on the board's SWD header.
 ./node build my_app      # builds the firmware, prints flash and RAM use
 ./node flash my_app      # programs the board (add --no-power if the board has its own supply)
 ./node log               # shows what node_log() printed, live (Ctrl-C quits)
+./node ota my_app        # updates a node over the air instead of flashing (needs the signing key)
 ./node docs              # opens the searchable reference in your browser
 ```
 
 `./node list` shows all apps. `./node check` tests everything and is what to run before you share code.
 `./node log` stops the processor for a few milliseconds every 0.5 s while it reads. The base firmware does not mind.
+
+### Update a node over the air
+
+A node that is on the car can be updated without the probe. Run `./node ota my_app`. It builds the app and sends it
+through the vehicle ECU to the node in `APP_NODE_ID`. `./node ota-info my_app` shows what the node runs.
+You need the signing key from the firmware lead: put it at `keys/ota_signing_key.pem`, or set `OTA_SIGNING_KEY`.
+Do not make a new key. Once a board has been updated over the air, `./node flash` refuses it: use `./node ota`.
 
 ## Tutorial: your first sensor node
 
